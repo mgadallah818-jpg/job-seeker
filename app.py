@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import re
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -22,13 +24,13 @@ from backend.config import (
     BACKEND_API_URL,
     DEFAULT_CV_PATH,
     INSTITUTION_CATEGORIES,
-    SMTP_APP_PASSWORD,
-    SMTP_EMAIL,
-    SMTP_HOST,
-    SMTP_PORT,
+    OUTPUTS_DIR,
+    get_smtp_config,
 )
 from backend.cv_parser import parse_cv_bytes, parse_cv_file
 from backend.database import JobDatabase
+from backend.email_finder import enrich_missing_job_emails
+from backend.email_verifier import scan_gmail_bounces, verify_email_address
 from backend.job_titles import generate_job_titles
 from backend.llm_client import LLMClient
 from backend.mailer import GmailMailer, get_smtp_setup_guide, save_smtp_to_local_env
@@ -77,7 +79,7 @@ class BackendClient:
 
     def is_api_online(self) -> bool:
         try:
-            r = httpx.get(f"{self.base_url}/health", timeout=1.5)
+            r = httpx.get(f"{self.base_url}/health", timeout=0.8)
             return r.status_code == 200
         except Exception:
             return False
@@ -310,10 +312,13 @@ class BackendClient:
         subject: str,
         body: str,
         job_id: int | None = None,
+        institution_name: str = "",
         reply_to: str | None = None,
         cc_self: bool = False,
         attachment_bytes: bytes | None = None,
         attachment_filename: str | None = None,
+        allow_duplicate: bool = False,
+        is_test: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "smtp_email": smtp_email,
@@ -324,10 +329,13 @@ class BackendClient:
             "subject": subject,
             "body": body,
             "job_id": job_id,
+            "institution_name": institution_name,
             "reply_to": reply_to,
             "cc_self": cc_self,
             "attachment_filename": attachment_filename,
             "attachment_base64": base64.b64encode(attachment_bytes).decode("ascii") if attachment_bytes else None,
+            "allow_duplicate": allow_duplicate,
+            "is_test": is_test,
         }
         try:
             r = httpx.post(f"{self.base_url}/email/send", json=payload, timeout=30.0)
@@ -335,6 +343,40 @@ class BackendClient:
                 return r.json()
         except Exception:
             pass
+        if not is_test:
+            v = verify_email_address(recipient_email)
+            if not v["deliverable"]:
+                return {
+                    "ok": False,
+                    "invalid_email": True,
+                    "verification": v,
+                    "message": f"Blocked before sending — {v['reason']} {v['recommendation']}",
+                }
+        if not is_test and not allow_duplicate:
+            existing = self._db.has_sent_to(recipient_email)
+            if existing:
+                if existing.get("delivery_status") == "Bounced":
+                    return {
+                        "ok": False,
+                        "duplicate_blocked": True,
+                        "bounced_blocked": True,
+                        "already_sent": existing,
+                        "message": (
+                            f"Blocked — {existing['recipient_email']} previously BOUNCED "
+                            f"({existing.get('bounce_reason') or 'Address rejected'}). "
+                            "Use the institution's Official Career Portal or enter a different HR email."
+                        ),
+                    }
+                return {
+                    "ok": False,
+                    "duplicate_blocked": True,
+                    "already_sent": existing,
+                    "message": (
+                        f"Duplicate blocked: You already sent an application to {existing['recipient_email']} "
+                        f"on {existing['last_sent_at']} (Subject: {existing['last_subject']}). "
+                        "Enable 'Allow re-sending' if you intentionally want to send again."
+                    ),
+                }
         mailer = GmailMailer(smtp_email, smtp_password, smtp_host, smtp_port)
         res = mailer.send_application(
             recipient_email=recipient_email,
@@ -352,6 +394,8 @@ class BackendClient:
             attachment_name=attachment_filename or "",
             status="Sent" if res["ok"] else "Failed",
             error_message="" if res["ok"] else res["message"],
+            is_test=is_test,
+            institution_name=institution_name,
         )
         return res
 
@@ -364,6 +408,88 @@ class BackendClient:
             pass
         return self._db.list_email_logs()
 
+    def list_sent_recipients(self) -> list[dict[str, Any]]:
+        try:
+            r = httpx.get(f"{self.base_url}/email/sent-recipients", timeout=10.0)
+            if r.status_code == 200:
+                return r.json().get("sent_recipients", [])
+        except Exception:
+            pass
+        return self._db.list_sent_recipients()
+
+    def remove_sent_recipient(self, email: str) -> bool:
+        try:
+            r = httpx.delete(f"{self.base_url}/email/sent-recipients", params={"email": email}, timeout=10.0)
+            if r.status_code == 200:
+                return bool(r.json().get("ok"))
+        except Exception:
+            pass
+        return self._db.remove_sent_recipient(email)
+
+    def verify_email(self, recipient_email: str, website_url: str = "") -> dict[str, Any]:
+        try:
+            r = httpx.post(
+                f"{self.base_url}/email/verify",
+                json={"recipient_email": recipient_email, "website_url": website_url},
+                timeout=10.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return verify_email_address(recipient_email, website_url=website_url)
+
+    def mark_bounced(self, recipient_email: str, bounce_reason: str = "") -> dict[str, Any]:
+        try:
+            r = httpx.post(
+                f"{self.base_url}/email/mark-bounced",
+                json={"recipient_email": recipient_email, "bounce_reason": bounce_reason},
+                timeout=10.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        rec = self._db.mark_recipient_bounced(recipient_email, bounce_reason)
+        return {"ok": rec is not None, "record": rec}
+
+    def sync_bounces(self, smtp_email: str, smtp_password: str) -> dict[str, Any]:
+        try:
+            r = httpx.post(
+                f"{self.base_url}/email/sync-bounces",
+                json={"smtp_email": smtp_email, "smtp_password": smtp_password},
+                timeout=30.0,
+            )
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        scan = scan_gmail_bounces(smtp_email=smtp_email, smtp_password=smtp_password)
+        if not scan["ok"]:
+            return scan
+        marked = []
+        for b in scan["bounces"]:
+            rec = self._db.mark_recipient_bounced(b["recipient_email"], b["reason"])
+            if rec:
+                marked.append(rec)
+        return {
+            "ok": True,
+            "bounces_found": len(scan["bounces"]),
+            "unique_bounced_emails": len({b["recipient_email"].lower() for b in scan["bounces"]}),
+            "bounces": scan["bounces"],
+            "message": scan["message"],
+        }
+
+    def enrich_emails(self, city: str | None = None, max_institutions: int = 35) -> dict[str, Any]:
+        payload = {"city": city, "max_institutions": max_institutions, "use_web_fallback": True}
+        try:
+            r = httpx.post(f"{self.base_url}/jobs/enrich-emails", json=payload, timeout=75.0)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return enrich_missing_job_emails(db=self._db, city=city, max_institutions=max_institutions, use_web_fallback=True)
+
 
 # ---------------------------------------------------------------------------
 # Session State Initialization
@@ -373,7 +499,11 @@ if "backend_url" not in st.session_state:
 
 api = BackendClient(st.session_state.backend_url)
 
-if "cv_data" not in st.session_state:
+if "cv_data" not in st.session_state or (
+    st.session_state.get("cv_filename") == "Dr_Naglaa_Moustafa_Senior_Registrar_CV_ATS1.pdf"
+    and DEFAULT_CV_PATH.exists()
+    and DEFAULT_CV_PATH.name != "Dr_Naglaa_Moustafa_Senior_Registrar_CV_ATS1.pdf"
+):
     if DEFAULT_CV_PATH.exists():
         loaded = api.load_default_cv()
         st.session_state.cv_data = loaded["cv"]
@@ -381,6 +511,9 @@ if "cv_data" not in st.session_state:
         st.session_state.cv_filename = DEFAULT_CV_PATH.name
         st.session_state.ats_audit = loaded["ats_audit"]
         st.session_state.job_titles = loaded["job_titles"]
+        st.session_state.selected_titles = [t["title"] for t in loaded["job_titles"]]
+        st.session_state["active_target_titles"] = list(st.session_state.selected_titles)
+        st.session_state.ats_result = None
     else:
         st.session_state.cv_data = None
         st.session_state.cv_bytes = None
@@ -396,6 +529,58 @@ if "selected_titles" not in st.session_state and st.session_state.job_titles:
 
 if "last_search_stats" not in st.session_state:
     st.session_state.last_search_stats = None
+
+# Initialize Gmail SMTP credentials dynamically from local .env (synced between Sidebar & Tab 6)
+_init_smtp = get_smtp_config()
+for _field, _default_val in (
+    ("smtp_email", _init_smtp["smtp_email"]),
+    ("smtp_password", _init_smtp["smtp_password"]),
+    ("smtp_host", _init_smtp["smtp_host"]),
+    ("smtp_port", int(_init_smtp["smtp_port"])),
+    ("cc_self", True),
+):
+    if _field not in st.session_state or (
+        _field in ("smtp_email", "smtp_password")
+        and not st.session_state[_field]
+        and _default_val
+    ):
+        st.session_state[_field] = _default_val
+    if f"sb_{_field}" not in st.session_state or (
+        _field in ("smtp_email", "smtp_password")
+        and not st.session_state[f"sb_{_field}"]
+        and st.session_state[_field]
+    ):
+        st.session_state[f"sb_{_field}"] = st.session_state[_field]
+    if f"t6_{_field}" not in st.session_state or (
+        _field in ("smtp_email", "smtp_password")
+        and not st.session_state[f"t6_{_field}"]
+        and st.session_state[_field]
+    ):
+        st.session_state[f"t6_{_field}"] = st.session_state[_field]
+
+
+def _sync_smtp_from(source_prefix: str, field: str) -> None:
+    val = st.session_state[f"{source_prefix}_{field}"]
+    st.session_state[field] = val
+    other_prefix = "t6" if source_prefix == "sb" else "sb"
+    st.session_state[f"{other_prefix}_{field}"] = val
+
+
+def _get_available_ats_attachments(cv_obj: dict[str, Any]) -> tuple[bytes | None, str, bytes | None, str]:
+    """Return (pdf_bytes, pdf_name, docx_bytes, docx_name) from session or saved outputs/."""
+    safe_base = re.sub(r"[^A-Za-z0-9_\-]+", "_", f"{cv_obj.get('full_name', 'Candidate')}_ATS_CV").strip("_") or "ATS_CV"
+    if st.session_state.ats_result is not None:
+        return (
+            st.session_state.ats_result["pdf_bytes"],
+            f"{safe_base}.pdf",
+            st.session_state.ats_result["docx_bytes"],
+            f"{safe_base}.docx",
+        )
+    saved_pdf: Path = OUTPUTS_DIR / f"{safe_base}.pdf"
+    saved_docx: Path = OUTPUTS_DIR / f"{safe_base}.docx"
+    pdf_b = saved_pdf.read_bytes() if saved_pdf.exists() else None
+    docx_b = saved_docx.read_bytes() if saved_docx.exists() else None
+    return pdf_b, f"{safe_base}.pdf", docx_b, f"{safe_base}.docx"
 
 
 # ---------------------------------------------------------------------------
@@ -424,6 +609,7 @@ with st.sidebar:
                 st.session_state.ats_audit = parsed["ats_audit"]
                 st.session_state.job_titles = parsed["job_titles"]
                 st.session_state.selected_titles = [t["title"] for t in parsed["job_titles"]]
+                st.session_state["active_target_titles"] = list(st.session_state.selected_titles)
                 st.session_state.ats_result = None
             st.success(f"Loaded: {uploaded.name}")
     elif st.session_state.cv_filename:
@@ -431,29 +617,70 @@ with st.sidebar:
 
     st.divider()
     st.subheader("📧 Gmail SMTP Setup")
-    smtp_email = st.text_input("Gmail Address", value=SMTP_EMAIL, placeholder="your.email@gmail.com")
-    smtp_password = st.text_input(
+    st.text_input(
+        "Gmail Address",
+        key="sb_smtp_email",
+        placeholder="your.email@gmail.com",
+        on_change=_sync_smtp_from,
+        args=("sb", "smtp_email"),
+    )
+    st.text_input(
         "Gmail App Password (16 chars)",
-        value=SMTP_APP_PASSWORD,
+        key="sb_smtp_password",
         type="password",
         help="Enable 2-Step Verification on Google Account, then create an App Password at myaccount.google.com/apppasswords.",
+        on_change=_sync_smtp_from,
+        args=("sb", "smtp_password"),
     )
     col_h, col_p = st.columns([2, 1])
     with col_h:
-        smtp_host = st.text_input("SMTP Host", value=SMTP_HOST)
+        st.text_input(
+            "SMTP Host",
+            key="sb_smtp_host",
+            on_change=_sync_smtp_from,
+            args=("sb", "smtp_host"),
+        )
     with col_p:
-        smtp_port = st.number_input("Port", value=int(SMTP_PORT), step=1)
-    cc_self = st.checkbox("CC myself on sent applications", value=True)
+        st.number_input(
+            "Port",
+            key="sb_smtp_port",
+            step=1,
+            min_value=1,
+            max_value=65535,
+            on_change=_sync_smtp_from,
+            args=("sb", "smtp_port"),
+        )
+    st.checkbox(
+        "CC myself on sent applications",
+        key="sb_cc_self",
+        on_change=_sync_smtp_from,
+        args=("sb", "cc_self"),
+    )
 
-    if st.button("🔌 Test Gmail SMTP Connection", width="stretch"):
-        with st.spinner("Testing SMTP login..."):
-            res = api.test_smtp(smtp_email, smtp_password, smtp_host, int(smtp_port))
-        if res["ok"]:
-            st.success(res["message"])
-        else:
-            st.error(res["message"])
+    smtp_email = st.session_state.smtp_email
+    smtp_password = st.session_state.smtp_password
+    smtp_host = st.session_state.smtp_host
+    smtp_port = int(st.session_state.smtp_port)
+    cc_self = bool(st.session_state.cc_self)
 
-    st.caption("Need help? Open **Tab 6: Gmail SMTP Setup & Test** for step-by-step instructions & test sending.")
+    sb_b1, sb_b2 = st.columns(2)
+    with sb_b1:
+        if st.button("🔌 Test SMTP", width="stretch"):
+            with st.spinner("Testing SMTP login..."):
+                res = api.test_smtp(smtp_email, smtp_password, smtp_host, smtp_port)
+            if res["ok"]:
+                st.success(res["message"])
+            else:
+                st.error(res["message"])
+    with sb_b2:
+        if st.button("💾 Save .env", width="stretch"):
+            if not smtp_email or not smtp_password:
+                st.error("Enter Gmail & App Password first.")
+            else:
+                saved = api.save_smtp_env(smtp_email, smtp_password, smtp_host, smtp_port)
+                st.success("Saved to .env!")
+
+    st.caption("You can also enter & test Gmail in **Tab 6: Gmail SMTP Setup & Test**.")
 
     st.divider()
     with st.expander("🤖 Optional AI / LLM Boost", expanded=False):
@@ -476,8 +703,16 @@ with st.sidebar:
 # Header
 # ---------------------------------------------------------------------------
 st.title("🏥 Direct-Career Medical & Academic Job Seeker")
+_smtp_ready_badge = (
+    f'<span class="badge-direct" style="margin-left:8px;background:#dbeafe;color:#1e40af;">'
+    f'Gmail SMTP Ready: {smtp_email}</span>'
+    if (smtp_email and len((smtp_password or "").replace(" ", "")) >= 16)
+    else '<span class="badge-direct" style="margin-left:8px;background:#fef3c7;color:#92400e;">'
+    'Gmail SMTP Not Configured — Open Sidebar or Tab 6</span>'
+)
 st.markdown(
-    '<span class="badge-direct">Direct Official Websites Only — Recruitment Platforms Strictly Excluded</span>',
+    '<span class="badge-direct">Direct Official Websites Only — Recruitment Platforms Strictly Excluded</span>'
+    + _smtp_ready_badge,
     unsafe_allow_html=True,
 )
 
@@ -556,6 +791,7 @@ with tab_cv:
             with st.spinner("Generating all eligible job titles..."):
                 st.session_state.job_titles = api.generate_titles(cv, llm_cfg)
                 st.session_state.selected_titles = [t["title"] for t in st.session_state.job_titles]
+                st.session_state["active_target_titles"] = list(st.session_state.selected_titles)
             st.success(f"Generated {len(st.session_state.job_titles)} job titles!")
 
     titles_df = pd.DataFrame(st.session_state.job_titles)
@@ -573,16 +809,25 @@ with tab_cv:
         )
 
         all_title_names = [t["title"] for t in st.session_state.job_titles]
+        if "active_target_titles" not in st.session_state:
+            st.session_state["active_target_titles"] = [
+                t for t in st.session_state.selected_titles if t in all_title_names
+            ] or list(all_title_names)
+        else:
+            st.session_state["active_target_titles"] = [
+                t for t in st.session_state["active_target_titles"] if t in all_title_names
+            ]
+
         st.session_state.selected_titles = st.multiselect(
             "Active Target Job Titles Used for Career Page Matching",
             options=all_title_names,
-            default=[t for t in st.session_state.selected_titles if t in all_title_names] or all_title_names,
+            key="active_target_titles",
         )
 
         custom_title = st.text_input("Add an extra custom job title (optional)", placeholder="e.g., Chief of Pathology")
         if st.button("➕ Add Custom Title") and custom_title.strip():
             ct = custom_title.strip()
-            if ct not in st.session_state.selected_titles:
+            if ct not in all_title_names:
                 st.session_state.job_titles.append(
                     {
                         "title": ct,
@@ -592,8 +837,10 @@ with tab_cv:
                         "search_keywords": [w.lower() for w in ct.split() if len(w) > 3],
                     }
                 )
-                st.session_state.selected_titles.append(ct)
-                st.rerun()
+            if ct not in st.session_state["active_target_titles"]:
+                st.session_state["active_target_titles"].append(ct)
+            st.session_state.selected_titles = list(st.session_state["active_target_titles"])
+            st.rerun()
 
 
 # ===========================================================================
@@ -678,54 +925,175 @@ with tab_search:
 # TAB 3: FOUND JOBS TABLE + SEND CV & PROPOSAL
 # ===========================================================================
 with tab_jobs:
-    st.subheader("📊 Found Jobs & Direct Institutional Portals")
+    hdr_c1, hdr_c2 = st.columns([2.2, 1.0])
+    with hdr_c1:
+        st.subheader("📊 Organized Job Queue & One-by-One Sender")
+    with hdr_c2:
+        if st.button("🔎 Find Missing HR Emails", type="secondary", width="stretch", help="Deeply crawl official contact/HR/career pages & domain search to fill missing HR emails."):
+            with st.spinner("Deep-scanning official websites for missing HR & recruitment emails (up to 45s)..."):
+                enr = api.enrich_emails()
+            st.session_state["tab3_send_flash"] = enr.get("message", "Email enrichment finished.")
+            st.rerun()
+
     all_stored_jobs = api.list_jobs()
+    saved_sent_list = api.list_sent_recipients()
+    sent_email_map: dict[str, dict[str, Any]] = {
+        r["recipient_email_lower"]: r for r in saved_sent_list
+    }
 
     if not all_stored_jobs:
         st.info("No jobs discovered yet. Go to **Tab 2: City Direct Career Search** and run a search first.")
     else:
-        f1, f2, f3, f4 = st.columns([1.2, 1.2, 1.2, 1])
+        # Enrich status flags on all jobs
+        for j in all_stored_jobs:
+            norm_hr = (j.get("hr_email") or "").strip().lower()
+            sr_info = sent_email_map.get(norm_hr) if norm_hr else None
+            is_bounced = bool(
+                j.get("status") == "Bounced"
+                or j.get("email_bounced")
+                or (sr_info and sr_info.get("delivery_status") == "Bounced")
+            )
+            is_already_sent = bool(j.get("status") == "Sent" or j.get("email_already_sent") or sr_info)
+            j["already_sent_flag"] = is_already_sent
+            j["bounced_flag"] = is_bounced
+            j["has_hr_email"] = bool(norm_hr)
+            j["queue_tier"] = (
+                0 if (norm_hr and not is_already_sent and not is_bounced)
+                else 1 if (not norm_hr and not is_already_sent and not is_bounced)
+                else 2 if (is_already_sent and not is_bounced)
+                else 3
+            )
+            j["sent_badge"] = (
+                "❌ Bounced" if is_bounced
+                else ("✅ Sent" if is_already_sent
+                      else ("📧 Ready" if norm_hr else "🌐 Portal Only"))
+            )
+
+        # Summary metrics across unique institutions
+        _ready_unique_emails = {
+            (j.get("hr_email") or "").strip().lower()
+            for j in all_stored_jobs
+            if j["queue_tier"] == 0
+        }
+        _portal_only_insts = {
+            j["institution_name"]
+            for j in all_stored_jobs
+            if j["queue_tier"] == 1
+        }
+        _sent_ok_count = sum(1 for r in saved_sent_list if r.get("delivery_status") != "Bounced")
+        _bounced_count = sum(1 for r in saved_sent_list if r.get("delivery_status") == "Bounced")
+
+        qm1, qm2, qm3, qm4 = st.columns(4)
+        qm1.metric("📧 Ready to Email (Unique)", len(_ready_unique_emails))
+        qm2.metric("🌐 Portal Only (No Email)", len(_portal_only_insts))
+        qm3.metric("✅ Emails Sent", _sent_ok_count)
+        qm4.metric("❌ Bounced", _bounced_count)
+
+        _top_flash = st.session_state.pop("tab3_send_flash", None)
+        if _top_flash:
+            st.success(_top_flash)
+
+        # Clean filter & organization bar
+        f1, f2, f3, f4 = st.columns([1.1, 1.1, 1.1, 1.3])
         cities = sorted({j["city"] for j in all_stored_jobs if j.get("city")})
         with f1:
             city_filter = st.selectbox("City", ["All"] + cities)
         with f2:
             cat_filter = st.selectbox("Category", ["All"] + INSTITUTION_CATEGORIES)
         with f3:
-            status_filter = st.selectbox("Status", ["All", "New", "Proposal Ready", "Sent", "Failed"])
+            queue_view = st.selectbox(
+                "Organize View",
+                [
+                    "Ready to Email First (All Unsent)",
+                    "Only Ready to Email (Has HR Email)",
+                    "Only Portal / Missing Email",
+                    "Show Everything (Including Sent)",
+                ],
+                index=0,
+            )
         with f4:
-            only_with_email = st.checkbox("Only with HR Email", value=False)
+            search_kw = st.text_input("Search institution / title / email", placeholder="e.g., KFSH, Al Borg, University")
 
-        search_kw = st.text_input("Filter by institution or job title", placeholder="e.g., KFSH, Al Borg, Pathology, University")
+        o_col1, o_col2, o_col3 = st.columns([1.2, 1.2, 1.2])
+        with o_col1:
+            dedup_by_inst = st.checkbox(
+                "One Row per Institution / Email (Recommended)",
+                value=True,
+                help="Collapses duplicate listings sharing the same institution or HR email so you go cleanly one by one.",
+            )
+        with o_col2:
+            auto_gen_proposal = st.checkbox(
+                "Auto-Generate Proposal for Each Next Job",
+                value=True,
+                help="Automatically generates a tailored proposal whenever you advance to the next institution.",
+            )
+        with o_col3:
+            auto_advance_on_send = st.checkbox(
+                "Auto-Advance to Next Email After Sending",
+                value=True,
+                help="Immediately moves to the next unsent institution after sending instead of staying on the sent one.",
+            )
 
-        filtered_jobs = []
+        # Apply filters & smart priority sorting
+        filtered_jobs: list[dict[str, Any]] = []
         for j in all_stored_jobs:
             if city_filter != "All" and j["city"] != city_filter:
                 continue
             if cat_filter != "All" and j["category"] != cat_filter:
                 continue
-            if status_filter != "All" and j["status"] != status_filter:
+            if queue_view == "Ready to Email First (All Unsent)" and (j["already_sent_flag"] or j["bounced_flag"]):
                 continue
-            if only_with_email and not j.get("hr_email"):
+            elif queue_view == "Only Ready to Email (Has HR Email)" and j["queue_tier"] != 0:
+                continue
+            elif queue_view == "Only Portal / Missing Email" and j["queue_tier"] != 1:
                 continue
             if search_kw.strip():
                 q = search_kw.strip().lower()
-                if q not in j["institution_name"].lower() and q not in j["job_title"].lower():
+                if (
+                    q not in j["institution_name"].lower()
+                    and q not in j["job_title"].lower()
+                    and q not in (j.get("hr_email") or "").lower()
+                ):
                     continue
             filtered_jobs.append(j)
 
-        st.caption(f"Showing **{len(filtered_jobs)}** of **{len(all_stored_jobs)}** saved direct-career entries.")
+        # Sort cleanly: Ready to Email -> Portal Only -> Sent -> Bounced, then highest match score, then ID
+        filtered_jobs.sort(key=lambda x: (x["queue_tier"], -float(x.get("match_score") or 0.0), x["id"]))
 
-        if filtered_jobs:
+        # Deduplicate repeated rows for the same HR email or same institution so queue is crisp 1-by-1
+        if dedup_by_inst:
+            deduped: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            for j in filtered_jobs:
+                norm_em = (j.get("hr_email") or "").strip().lower()
+                key = f"em:{norm_em}" if norm_em else f"inst:{j['institution_name'].strip().lower()}"
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                deduped.append(j)
+            filtered_jobs = deduped
+
+        st.caption(
+            f"Organized queue: **{len(filtered_jobs)}** institution(s) shown "
+            f"(from {len(all_stored_jobs)} total entries) | 🛡️ **{len(saved_sent_list)}** sent/bounced email(s) protected."
+        )
+
+        if not filtered_jobs:
+            st.info(
+                "No institutions match this view! Switch **Organize View** to **Show Everything (Including Sent)**, "
+                "click **🔎 Find Missing HR Emails**, or run a new city search in **Tab 2**."
+            )
+        else:
             jobs_df = pd.DataFrame(filtered_jobs)
             st.dataframe(
                 jobs_df[
                     [
                         "id",
+                        "sent_badge",
                         "institution_name",
                         "category",
-                        "city",
-                        "job_title",
                         "hr_email",
+                        "job_title",
                         "match_score",
                         "career_page_url",
                         "status",
@@ -735,11 +1103,11 @@ with tab_jobs:
                 hide_index=True,
                 column_config={
                     "id": st.column_config.NumberColumn("ID", width="small"),
+                    "sent_badge": "Queue Status",
                     "institution_name": "Institution",
                     "category": "Type",
-                    "city": "City",
-                    "job_title": "Job / Portal Title",
                     "hr_email": "Direct HR Email",
+                    "job_title": "Job / Portal Title",
                     "match_score": st.column_config.ProgressColumn("Match %", min_value=0, max_value=100),
                     "career_page_url": st.column_config.LinkColumn("Official Career Page"),
                     "status": "Status",
@@ -747,17 +1115,48 @@ with tab_jobs:
             )
 
             st.divider()
-            st.subheader("✉️ Tailor Proposal & Send CV for a Selected Job")
+            st.subheader("🚀 One-by-One Application Queue")
 
+            queue_ids = [j["id"] for j in filtered_jobs]
             job_labels = {
-                j["id"]: f"#{j['id']} | [{j['category']}] {j['institution_name']} — {j['job_title'][:55]} ({j['status']})"
-                for j in filtered_jobs
+                j["id"]: (
+                    f"{idx + 1}/{len(filtered_jobs)} | {j['sent_badge']} | #{j['id']} [{j['category']}] "
+                    f"{j['institution_name']} — {j.get('hr_email') or 'Portal Only'}"
+                )
+                for idx, j in enumerate(filtered_jobs)
             }
-            selected_job_id = st.selectbox(
-                "Select a Job / Institution to Apply To",
-                options=list(job_labels.keys()),
-                format_func=lambda jid: job_labels[jid],
-            )
+
+            # Maintain stable selection across reruns — NEVER jump back to #40!
+            pending_next_id = st.session_state.pop("tab3_next_job_id", None)
+            if pending_next_id in queue_ids:
+                st.session_state["tab3_selected_job_id"] = pending_next_id
+            elif st.session_state.get("tab3_selected_job_id") not in queue_ids:
+                st.session_state["tab3_selected_job_id"] = queue_ids[0]
+
+            cur_idx = queue_ids.index(st.session_state["tab3_selected_job_id"])
+
+            # Queue navigation controls
+            nav_prev, nav_sel, nav_next = st.columns([0.8, 2.8, 0.9])
+            with nav_prev:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("⬅️ Previous", width="stretch", disabled=(cur_idx <= 0), key="queue_prev_btn"):
+                    st.session_state["tab3_next_job_id"] = queue_ids[cur_idx - 1]
+                    st.rerun()
+            with nav_sel:
+                selected_job_id = st.selectbox(
+                    f"Active Queue Item ({cur_idx + 1} of {len(queue_ids)})",
+                    options=queue_ids,
+                    format_func=lambda jid: job_labels[jid],
+                    key="tab3_selected_job_id",
+                )
+            with nav_next:
+                st.markdown("<br>", unsafe_allow_html=True)
+                if st.button("⏭️ Skip / Next", width="stretch", disabled=(cur_idx >= len(queue_ids) - 1), key="queue_next_btn"):
+                    st.session_state["tab3_next_job_id"] = queue_ids[cur_idx + 1]
+                    st.rerun()
+
+            cur_idx = queue_ids.index(selected_job_id)
+            st.progress((cur_idx + 1) / max(1, len(queue_ids)), text=f"Queue Progress: Item {cur_idx + 1} of {len(queue_ids)}")
             sel_job = next(j for j in filtered_jobs if j["id"] == selected_job_id)
 
             j_left, j_right = st.columns([1, 1.3])
@@ -778,6 +1177,30 @@ with tab_jobs:
                     key=f"rec_email_{selected_job_id}",
                     placeholder="careers@hospital.com",
                 )
+                v_col1, v_col2 = st.columns(2)
+                with v_col1:
+                    if st.button("🔍 Verify Email (MX Check)", key=f"verify_em_{selected_job_id}", width="stretch"):
+                        with st.spinner("Checking DNS MX & role quality..."):
+                            st.session_state[f"verify_res_{selected_job_id}"] = api.verify_email(
+                                recipient_email, website_url=sel_job.get("website_url", "")
+                            )
+                with v_col2:
+                    if sel_job.get("career_page_url"):
+                        st.link_button(
+                            "🌐 Apply on Official Portal",
+                            url=sel_job["career_page_url"],
+                            width="stretch",
+                        )
+
+                v_res = st.session_state.get(f"verify_res_{selected_job_id}")
+                if v_res and v_res.get("email", "").lower() == (recipient_email or "").strip().lower():
+                    if not v_res["deliverable"]:
+                        st.error(f"❌ **Will Bounce:** {v_res['reason']} {v_res['recommendation']}")
+                    elif v_res["risk"] == "medium":
+                        st.warning(f"⚠️ **Caution:** {v_res['reason']} {v_res['recommendation']}")
+                    else:
+                        st.success(f"✅ **MX Verified:** {v_res['reason']}")
+
                 edited_requirements = st.text_area(
                     "Job Requirements (scraped — you may also paste exact requirements from the career portal)",
                     value=sel_job.get("requirements", ""),
@@ -823,15 +1246,36 @@ with tab_jobs:
                         st.rerun()
 
             with j_right:
-                if subj_key not in st.session_state:
-                    st.session_state[subj_key] = (
-                        sel_job.get("proposal_subject")
-                        or f"Application for {sel_job['job_title']} – {cv.get('full_name', '')}"
+                # Auto-generate tailored proposal when entering a new queue item if enabled & body is empty
+                needs_auto_gen = (
+                    auto_gen_proposal
+                    and not (st.session_state.get(body_key) or "").strip()
+                    and not (sel_job.get("proposal_body") or "").strip()
+                )
+                if needs_auto_gen:
+                    _auto_prop = api.generate_proposal(
+                        cv_data=cv,
+                        institution_name=sel_job["institution_name"],
+                        job_title=sel_job["job_title"],
+                        category=sel_job["category"],
+                        job_requirements=edited_requirements,
+                        tone=tone_choice,
+                        job_id=selected_job_id,
+                        llm_cfg=llm_cfg,
                     )
-                if body_key not in st.session_state:
-                    st.session_state[body_key] = sel_job.get("proposal_body") or ""
-                if cl_key not in st.session_state:
-                    st.session_state[cl_key] = sel_job.get("cover_letter") or ""
+                    st.session_state[subj_key] = _auto_prop["subject"]
+                    st.session_state[body_key] = _auto_prop["email_body"]
+                    st.session_state[cl_key] = _auto_prop["cover_letter"]
+                else:
+                    if subj_key not in st.session_state:
+                        st.session_state[subj_key] = (
+                            sel_job.get("proposal_subject")
+                            or f"Application for {sel_job['job_title']} – {cv.get('full_name', '')}"
+                        )
+                    if body_key not in st.session_state:
+                        st.session_state[body_key] = sel_job.get("proposal_body") or ""
+                    if cl_key not in st.session_state:
+                        st.session_state[cl_key] = sel_job.get("cover_letter") or ""
 
                 if st.session_state.pop(f"prop_notice_{selected_job_id}", False):
                     st.success("Tailored proposal generated and filled below! Review/edit, then send via Gmail SMTP.")
@@ -854,30 +1298,74 @@ with tab_jobs:
                             key=f"dl_cl_{selected_job_id}",
                         )
 
-                # Choose which CV attachment to send
+                # Choose which CV attachment to send (auto-detects saved ATS files in outputs/ too)
+                ats_pdf_b, ats_pdf_name, ats_docx_b, ats_docx_name = _get_available_ats_attachments(cv)
                 att_options = [f"Original CV ({st.session_state.cv_filename})"]
-                if st.session_state.ats_result is not None:
+                if ats_pdf_b is not None:
                     att_options.insert(0, "ATS-Enhanced CV (2-Page PDF) [Recommended]")
+                if ats_docx_b is not None:
                     att_options.append("ATS-Enhanced CV (DOCX)")
                 att_choice = st.radio("CV Attachment to Send", att_options, horizontal=True)
 
-                if st.button("📨 Send CV & Proposal via Gmail SMTP", type="primary", width="stretch"):
+                # Duplicate & Bounce protection check for the current recipient email
+                rec_norm = (recipient_email or "").strip().lower()
+                prev_sent_rec = sent_email_map.get(rec_norm) if rec_norm else None
+                allow_resend_single = False
+                if prev_sent_rec:
+                    if prev_sent_rec.get("delivery_status") == "Bounced":
+                        st.error(
+                            f"❌ **Previously Bounced:** `{prev_sent_rec['recipient_email']}` rejected delivery "
+                            f"(*{prev_sent_rec.get('bounce_reason') or 'Address not found / rejected'}*). "
+                            "**Recommended:** Click **🌐 Apply on Official Portal** on the left or enter a verified alternate HR email."
+                        )
+                    else:
+                        st.warning(
+                            f"🛡️ **Duplicate Protection Active:** You already sent an application to "
+                            f"**{prev_sent_rec['recipient_email']}** on `{prev_sent_rec['last_sent_at']}` "
+                            f"(Sent {prev_sent_rec['send_count']}x | Last subject: *{prev_sent_rec['last_subject']}*)."
+                        )
+                    allow_resend_single = st.checkbox(
+                        "Allow re-sending to this email anyway",
+                        value=False,
+                        key=f"allow_dup_{selected_job_id}",
+                    )
+
+                send_btn_label = (
+                    "📨 Send CV & Proposal & Go to Next ➡️"
+                    if auto_advance_on_send
+                    else "📨 Send CV & Proposal via Gmail SMTP"
+                )
+                if st.button(
+                    send_btn_label,
+                    type="primary",
+                    width="stretch",
+                    disabled=bool(prev_sent_rec and not allow_resend_single),
+                ):
                     if not recipient_email.strip() or "@" not in recipient_email:
                         st.error("Please enter a valid recipient HR email address above.")
                     elif not email_body.strip():
                         st.error("Please generate or enter a proposal email body first.")
                     elif not smtp_email or not smtp_password:
-                        st.error("Please configure your Gmail Address & 16-char App Password in the sidebar first.")
+                        st.error("Please configure your Gmail Address & 16-char App Password in the Sidebar or Tab 6 first.")
                     else:
-                        if "ATS-Enhanced CV (2-Page PDF)" in att_choice and st.session_state.ats_result:
-                            att_bytes = st.session_state.ats_result["pdf_bytes"]
-                            att_name = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
-                        elif "ATS-Enhanced CV (DOCX)" in att_choice and st.session_state.ats_result:
-                            att_bytes = st.session_state.ats_result["docx_bytes"]
-                            att_name = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.docx"
+                        if "ATS-Enhanced CV (2-Page PDF)" in att_choice and ats_pdf_b is not None:
+                            att_bytes = ats_pdf_b
+                            att_name = ats_pdf_name
+                        elif "ATS-Enhanced CV (DOCX)" in att_choice and ats_docx_b is not None:
+                            att_bytes = ats_docx_b
+                            att_name = ats_docx_name
                         else:
                             att_bytes = st.session_state.cv_bytes
                             att_name = st.session_state.cv_filename
+
+                        # Persist any edited HR email, requirements, subject & body before sending
+                        api.update_job(
+                            selected_job_id,
+                            hr_email=recipient_email.strip(),
+                            requirements=edited_requirements,
+                            proposal_subject=email_subject,
+                            proposal_body=email_body,
+                        )
 
                         with st.spinner(f"Sending application with {att_name} to {recipient_email}..."):
                             send_res = api.send_email(
@@ -889,13 +1377,41 @@ with tab_jobs:
                                 subject=email_subject,
                                 body=email_body,
                                 job_id=selected_job_id,
+                                institution_name=sel_job["institution_name"],
                                 reply_to=cv.get("email") or smtp_email,
                                 cc_self=cc_self,
                                 attachment_bytes=att_bytes,
                                 attachment_filename=att_name,
+                                allow_duplicate=allow_resend_single,
                             )
                         if send_res["ok"]:
-                            st.success(send_res["message"])
+                            just_sent_norm = recipient_email.strip().lower()
+                            # Automatically pick the NEXT unsent item in the queue (skipping any row with the same HR email)
+                            if auto_advance_on_send:
+                                next_candidate_id = None
+                                ordered_after = filtered_jobs[cur_idx + 1 :] + filtered_jobs[:cur_idx]
+                                for cand in ordered_after:
+                                    cand_em = (cand.get("hr_email") or "").strip().lower()
+                                    if cand["id"] == selected_job_id:
+                                        continue
+                                    if cand_em and cand_em == just_sent_norm:
+                                        continue
+                                    if not cand["already_sent_flag"] and not cand["bounced_flag"]:
+                                        next_candidate_id = cand["id"]
+                                        break
+                                if next_candidate_id is not None:
+                                    st.session_state["tab3_next_job_id"] = next_candidate_id
+                                    next_inst = next(c["institution_name"] for c in filtered_jobs if c["id"] == next_candidate_id)
+                                    adv_note = f" Advanced automatically to next institution: **{next_inst}**."
+                                else:
+                                    adv_note = " 🎉 You reached the end of the queue!"
+                            else:
+                                st.session_state["tab3_next_job_id"] = selected_job_id
+                                adv_note = ""
+
+                            st.session_state["tab3_send_flash"] = (
+                                f"✅ {send_res['message']} (Attachment: {att_name}).{adv_note}"
+                            )
                             st.rerun()
                         else:
                             st.error(send_res["message"])
@@ -903,7 +1419,21 @@ with tab_jobs:
             # Bulk Send Section
             st.divider()
             with st.expander("🚀 Batch Generate & Send to Multiple Institutions (with HR Emails)", expanded=False):
-                eligible_jobs = [j for j in filtered_jobs if j.get("hr_email") and j.get("status") != "Sent"]
+                eligible_jobs = [
+                    j for j in filtered_jobs
+                    if j.get("hr_email")
+                    and j.get("status") != "Sent"
+                    and (j.get("hr_email") or "").strip().lower() not in sent_email_map
+                ]
+                already_emailed_count = sum(
+                    1 for j in filtered_jobs
+                    if j.get("hr_email")
+                    and (j.get("status") == "Sent" or (j.get("hr_email") or "").strip().lower() in sent_email_map)
+                )
+                if already_emailed_count:
+                    st.caption(
+                        f"🛡️ Duplicate protection automatically excluded **{already_emailed_count}** already-sent institution(s) from batch selection."
+                    )
                 if not eligible_jobs:
                     st.info("No unsent jobs with HR emails in the current filter. You can manually add HR emails to rows above.")
                 else:
@@ -912,18 +1442,27 @@ with tab_jobs:
                         options=[j["id"] for j in eligible_jobs],
                         format_func=lambda jid: f"#{jid} {next(x['institution_name'] for x in eligible_jobs if x['id'] == jid)} ({next(x['hr_email'] for x in eligible_jobs if x['id'] == jid)})",
                     )
+                    bulk_pdf_b, bulk_pdf_name, _, _ = _get_available_ats_attachments(cv)
                     bulk_use_ats = st.checkbox(
-                        "Attach ATS-Enhanced PDF CV (if generated)",
-                        value=st.session_state.ats_result is not None,
+                        "Attach ATS-Enhanced PDF CV (2-Page Recommended)",
+                        value=bulk_pdf_b is not None,
                     )
                     if st.button("📨 Auto-Generate Tailored Proposals & Batch Send Selected", disabled=not bulk_ids):
                         if not smtp_email or not smtp_password:
-                            st.error("Please configure Gmail SMTP credentials in the sidebar first.")
+                            st.error("Please configure Gmail SMTP credentials in the Sidebar or Tab 6 first.")
                         else:
                             progress = st.progress(0)
                             sent_ok = 0
+                            skipped_dup = 0
+                            batch_seen_emails: set[str] = set()
                             for idx, jid in enumerate(bulk_ids):
                                 job_row = next(x for x in eligible_jobs if x["id"] == jid)
+                                hr_norm = (job_row.get("hr_email") or "").strip().lower()
+                                if hr_norm in batch_seen_emails or hr_norm in sent_email_map:
+                                    skipped_dup += 1
+                                    progress.progress((idx + 1) / len(bulk_ids))
+                                    continue
+
                                 prop = api.generate_proposal(
                                     cv_data=cv,
                                     institution_name=job_row["institution_name"],
@@ -934,9 +1473,9 @@ with tab_jobs:
                                     job_id=jid,
                                     llm_cfg=llm_cfg,
                                 )
-                                if bulk_use_ats and st.session_state.ats_result:
-                                    att_b = st.session_state.ats_result["pdf_bytes"]
-                                    att_n = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
+                                if bulk_use_ats and bulk_pdf_b is not None:
+                                    att_b = bulk_pdf_b
+                                    att_n = bulk_pdf_name
                                 else:
                                     att_b = st.session_state.cv_bytes
                                     att_n = st.session_state.cv_filename
@@ -950,21 +1489,108 @@ with tab_jobs:
                                     subject=prop["subject"],
                                     body=prop["email_body"],
                                     job_id=jid,
+                                    institution_name=job_row["institution_name"],
                                     reply_to=cv.get("email") or smtp_email,
                                     cc_self=cc_self,
                                     attachment_bytes=att_b,
                                     attachment_filename=att_n,
+                                    allow_duplicate=False,
                                 )
                                 if res["ok"]:
                                     sent_ok += 1
+                                    batch_seen_emails.add(hr_norm)
+                                elif res.get("duplicate_blocked"):
+                                    skipped_dup += 1
                                 progress.progress((idx + 1) / len(bulk_ids))
                                 time.sleep(1.5)  # Polite Gmail SMTP throttle
-                            st.success(f"Batch complete: {sent_ok}/{len(bulk_ids)} applications sent successfully.")
+                            skip_note = f" ({skipped_dup} duplicate email(s) skipped)" if skipped_dup else ""
+                            st.session_state["tab3_send_flash"] = (
+                                f"Batch complete: {sent_ok}/{len(bulk_ids)} applications sent{skip_note}!"
+                            )
                             st.rerun()
 
-        # Email delivery history
+        # Saved Sent Emails (Duplicate & Bounce Protection List) & Delivery History
         st.divider()
-        with st.expander("📜 Sent Applications & Email Delivery Log", expanded=False):
+        with st.expander(f"🛡️ Saved Sent & Bounced Emails — Duplicate Protection ({len(saved_sent_list)})", expanded=False):
+            sync_c1, sync_c2 = st.columns([1.4, 1.6])
+            with sync_c1:
+                if st.button("🔄 Check Gmail Inbox for Bounced Emails", width="stretch"):
+                    if not smtp_email or not smtp_password:
+                        st.error("Configure Gmail SMTP credentials in Sidebar or Tab 6 first.")
+                    else:
+                        with st.spinner("Scanning Gmail inbox for Mailer-Daemon bounce notifications..."):
+                            sync_res = api.sync_bounces(smtp_email, smtp_password)
+                        if sync_res.get("ok"):
+                            st.session_state["tab3_send_flash"] = sync_res["message"]
+                            st.rerun()
+                        else:
+                            st.error(sync_res.get("message", "Could not scan Gmail bounces."))
+            with sync_c2:
+                st.caption(
+                    "Checks your Gmail inbox (read-only) for `Delivery Status Notification (Failure)` bounce replies "
+                    "and automatically flags bounced addresses as **Bounced ❌** so you use their Official Career Portal instead."
+                )
+
+            if saved_sent_list:
+                for row in saved_sent_list:
+                    row.setdefault("delivery_status", "Sent")
+                    row.setdefault("bounce_reason", "")
+                sent_df = pd.DataFrame(saved_sent_list)[
+                    [
+                        "recipient_email",
+                        "institution_name",
+                        "delivery_status",
+                        "bounce_reason",
+                        "send_count",
+                        "last_sent_at",
+                    ]
+                ]
+                st.dataframe(
+                    sent_df,
+                    width="stretch",
+                    hide_index=True,
+                    column_config={
+                        "recipient_email": "Saved Email",
+                        "institution_name": "Institution",
+                        "delivery_status": "Delivery",
+                        "bounce_reason": "Bounce Reason (if any)",
+                        "send_count": "Times Sent",
+                        "last_sent_at": "Last Sent (UTC)",
+                    },
+                )
+                d_col1, d_col2, d_col3 = st.columns([1.0, 1.3, 1.3])
+                with d_col1:
+                    st.download_button(
+                        "⬇️ Export Sent/Bounced (.csv)",
+                        data=sent_df.to_csv(index=False).encode("utf-8"),
+                        file_name="saved_sent_emails.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+                with d_col2:
+                    mark_b_choice = st.selectbox(
+                        "Mark an email as Bounced ❌",
+                        options=[""] + [r["recipient_email"] for r in saved_sent_list if r.get("delivery_status") != "Bounced"],
+                        key="mark_bounced_sel",
+                    )
+                    if mark_b_choice and st.button("❌ Flag as Bounced", key="mark_bounced_btn"):
+                        api.mark_bounced(mark_b_choice, "Manually marked as bounced (delivery failure received)")
+                        st.toast(f"Flagged {mark_b_choice} as Bounced ❌")
+                        st.rerun()
+                with d_col3:
+                    unblock_choice = st.selectbox(
+                        "Unblock an email (allow re-sending)",
+                        options=[""] + [r["recipient_email"] for r in saved_sent_list],
+                        key="unblock_sent_email_sel",
+                    )
+                    if unblock_choice and st.button("🔓 Remove from Blocklist", key="unblock_sent_btn"):
+                        api.remove_sent_recipient(unblock_choice)
+                        st.toast(f"Removed {unblock_choice} from duplicate protection list.")
+                        st.rerun()
+            else:
+                st.caption("No job applications sent yet. Every email you send will be automatically saved here to prevent duplicates.")
+
+        with st.expander("📜 Full Email Delivery Log (Including Test & Failed Attempts)", expanded=False):
             logs = api.email_logs()
             if logs:
                 st.dataframe(pd.DataFrame(logs), width="stretch", hide_index=True)
@@ -1127,20 +1753,42 @@ with tab_proposal:
         with sp_rec_col:
             sp_recipient = st.text_input("Recipient HR Email", placeholder="careers@hospital.com", key="sp_recipient")
         with sp_att_col:
+            sp_pdf_b, sp_pdf_name, sp_docx_b, sp_docx_name = _get_available_ats_attachments(cv)
             sp_att_opts = [f"Original CV ({st.session_state.cv_filename})"]
-            if st.session_state.ats_result is not None:
+            if sp_pdf_b is not None:
                 sp_att_opts.insert(0, "ATS-Enhanced CV (2-Page PDF)")
+            if sp_docx_b is not None:
+                sp_att_opts.append("ATS-Enhanced CV (DOCX)")
             sp_att_choice = st.radio("Attachment", sp_att_opts, horizontal=True, key="sp_att_choice")
 
-        if st.button("📨 Send Custom Proposal + CV Now", type="primary", width="stretch"):
+        sp_norm = (sp_recipient or "").strip().lower()
+        sp_prev_sent = sent_email_map.get(sp_norm) if sp_norm else None
+        sp_allow_dup = False
+        if sp_prev_sent:
+            st.warning(
+                f"🛡️ **Duplicate Protection Active:** You already sent an application to "
+                f"**{sp_prev_sent['recipient_email']}** on `{sp_prev_sent['last_sent_at']}` "
+                f"(Last subject: *{sp_prev_sent['last_subject']}*)."
+            )
+            sp_allow_dup = st.checkbox("Allow re-sending to this email anyway", value=False, key="sp_allow_dup")
+
+        if st.button(
+            "📨 Send Custom Proposal + CV Now",
+            type="primary",
+            width="stretch",
+            disabled=bool(sp_prev_sent and not sp_allow_dup),
+        ):
             if not sp_recipient.strip() or "@" not in sp_recipient:
                 st.error("Please enter a valid recipient email address.")
             elif not smtp_email or not smtp_password:
-                st.error("Please configure your Gmail Address & 16-char App Password in the sidebar (see Tab 6 for step-by-step setup).")
+                st.error("Please configure your Gmail Address & 16-char App Password in the Sidebar or Tab 6 first.")
             else:
-                if "ATS-Enhanced CV" in sp_att_choice and st.session_state.ats_result:
-                    att_b = st.session_state.ats_result["pdf_bytes"]
-                    att_n = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
+                if "ATS-Enhanced CV (2-Page PDF)" in sp_att_choice and sp_pdf_b is not None:
+                    att_b = sp_pdf_b
+                    att_n = sp_pdf_name
+                elif "ATS-Enhanced CV (DOCX)" in sp_att_choice and sp_docx_b is not None:
+                    att_b = sp_docx_b
+                    att_n = sp_docx_name
                 else:
                     att_b = st.session_state.cv_bytes
                     att_n = st.session_state.cv_filename
@@ -1154,49 +1802,100 @@ with tab_proposal:
                         subject=sp_subj_val,
                         body=sp_email_val,
                         job_id=None,
+                        institution_name=p_inst.strip(),
                         reply_to=cv.get("email") or smtp_email,
                         cc_self=cc_self,
                         attachment_bytes=att_b,
                         attachment_filename=att_n,
+                        allow_duplicate=sp_allow_dup,
                     )
                 if res["ok"]:
-                    st.success(res["message"])
+                    st.success(f"{res['message']} — Saved to duplicate-protection list!")
                 else:
                     st.error(res["message"])
 
 
 # ===========================================================================
-# TAB 6: GMAIL SMTP SETUP GUIDE, DIAGNOSTICS & SELF-TEST
+# TAB 6: GMAIL SMTP SETUP GUIDE, CREDENTIALS, DIAGNOSTICS & SELF-TEST
 # ===========================================================================
 with tab_smtp:
-    st.subheader("📧 How to Send Applications via Gmail SMTP (Step-by-Step Guide & Live Test)")
+    st.subheader("📧 Gmail SMTP Setup, Credentials & Live Test")
     guide = api.get_smtp_guide()
 
-    # Live status check of current sidebar SMTP inputs
+    st.markdown("### 🔑 Your Gmail SMTP Credentials")
+    st.caption("Edit your Gmail address and 16-character App Password here (automatically synced with the sidebar).")
+
+    g_c1, g_c2 = st.columns([1.3, 1.3])
+    with g_c1:
+        st.text_input(
+            "Gmail Address",
+            key="t6_smtp_email",
+            placeholder="your.email@gmail.com",
+            on_change=_sync_smtp_from,
+            args=("t6", "smtp_email"),
+        )
+    with g_c2:
+        st.text_input(
+            "Gmail App Password (16 characters)",
+            key="t6_smtp_password",
+            type="password",
+            placeholder="xxxx xxxx xxxx xxxx",
+            help="Spaces are stripped automatically. Use a 16-character Google App Password (not your normal Gmail password).",
+            on_change=_sync_smtp_from,
+            args=("t6", "smtp_password"),
+        )
+
+    g_c3, g_c4, g_c5 = st.columns([1.2, 0.8, 1.0])
+    with g_c3:
+        st.text_input(
+            "SMTP Host",
+            key="t6_smtp_host",
+            on_change=_sync_smtp_from,
+            args=("t6", "smtp_host"),
+        )
+    with g_c4:
+        st.number_input(
+            "SMTP Port",
+            key="t6_smtp_port",
+            step=1,
+            min_value=1,
+            max_value=65535,
+            help="587 = STARTTLS (Recommended), 465 = SSL",
+            on_change=_sync_smtp_from,
+            args=("t6", "smtp_port"),
+        )
+    with g_c5:
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.checkbox(
+            "CC myself on sent applications",
+            key="t6_cc_self",
+            on_change=_sync_smtp_from,
+            args=("t6", "cc_self"),
+        )
+
+    # Refresh locals in case Tab 6 inputs were just updated
+    smtp_email = st.session_state.smtp_email
+    smtp_password = st.session_state.smtp_password
+    smtp_host = st.session_state.smtp_host
+    smtp_port = int(st.session_state.smtp_port)
+    cc_self = bool(st.session_state.cc_self)
+
+    # Live status check of current SMTP inputs
     clean_pw = (smtp_password or "").replace(" ", "")
     sc1, sc2, sc3, sc4 = st.columns(4)
     sc1.metric("Gmail Address", "Ready ✅" if ("@" in (smtp_email or "")) else "Missing ❌")
     sc2.metric("App Password (16 chars)", "Ready ✅" if len(clean_pw) == 16 else f"{len(clean_pw)}/16 chars ⚠️")
     sc3.metric("SMTP Server", smtp_host or "smtp.gmail.com")
-    sc4.metric("SMTP Port", f"{int(smtp_port)} ({'STARTTLS' if int(smtp_port) == 587 else 'SSL' if int(smtp_port) == 465 else 'Custom'})")
-
-    st.markdown("### Step-by-Step Setup")
-    for s in guide["steps"]:
-        st.markdown(f"**Step {s['step']}. {s['title']}**  \n{s['details']}")
-
-    st.info(
-        "**Important:** Google blocks regular Gmail passwords for SMTP. You MUST generate a **16-character App Password** at "
-        "[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) (requires 2-Step Verification enabled)."
-    )
+    sc4.metric("SMTP Port", f"{smtp_port} ({'STARTTLS' if smtp_port == 587 else 'SSL' if smtp_port == 465 else 'Custom'})")
 
     st.divider()
-    st.markdown("### 🧪 Verify & Send a Live Test Email to Yourself")
+    st.markdown("### 🧪 Verify, Save & Send a Live Test Email to Yourself")
     t_col1, t_col2, t_col3 = st.columns(3)
 
     with t_col1:
         if st.button("🔌 1. Test SMTP Login Only", width="stretch"):
             with st.spinner("Connecting to Gmail SMTP..."):
-                res = api.test_smtp(smtp_email, smtp_password, smtp_host, int(smtp_port))
+                res = api.test_smtp(smtp_email, smtp_password, smtp_host, smtp_port)
             if res["ok"]:
                 st.success(res["message"])
             else:
@@ -1205,19 +1904,20 @@ with tab_smtp:
     with t_col2:
         if st.button("💾 2. Save SMTP to Local .env", width="stretch"):
             if not smtp_email or not smtp_password:
-                st.error("Enter Gmail Address and 16-char App Password in the sidebar first.")
+                st.error("Enter Gmail Address and 16-char App Password above first.")
             else:
-                saved = api.save_smtp_env(smtp_email, smtp_password, smtp_host, int(smtp_port))
+                saved = api.save_smtp_env(smtp_email, smtp_password, smtp_host, smtp_port)
                 st.success(saved["message"])
 
     with t_col3:
         if st.button("📨 3. Send Test Email + CV to Myself", type="primary", width="stretch"):
             if not smtp_email or not smtp_password:
-                st.error("Enter Gmail Address and 16-char App Password in the sidebar first.")
+                st.error("Enter Gmail Address and 16-char App Password above first.")
             else:
-                if st.session_state.ats_result is not None:
-                    test_att_bytes = st.session_state.ats_result["pdf_bytes"]
-                    test_att_name = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
+                t6_pdf_b, t6_pdf_name, _, _ = _get_available_ats_attachments(cv)
+                if t6_pdf_b is not None:
+                    test_att_bytes = t6_pdf_b
+                    test_att_name = t6_pdf_name
                 else:
                     test_att_bytes = st.session_state.cv_bytes
                     test_att_name = st.session_state.cv_filename
@@ -1227,13 +1927,13 @@ with tab_smtp:
                         smtp_email=smtp_email,
                         smtp_password=smtp_password,
                         smtp_host=smtp_host,
-                        smtp_port=int(smtp_port),
+                        smtp_port=smtp_port,
                         recipient_email=smtp_email.strip(),
                         subject=f"[SMTP Test] Job Seeker Ready – {cv.get('full_name', 'Candidate')}",
                         body=(
                             f"Hello,\n\n"
                             f"This is a live test email from your Direct-Career Job Seeker app.\n"
-                            f"Your Gmail SMTP connection ({smtp_host}:{int(smtp_port)}) is working properly, "
+                            f"Your Gmail SMTP connection ({smtp_host}:{smtp_port}) is working properly, "
                             f"and your CV ({test_att_name}) is attached.\n\n"
                             f"You are ready to send real applications from Tab 3 (Found Jobs Table & Send)!"
                         ),
@@ -1242,6 +1942,7 @@ with tab_smtp:
                         cc_self=False,
                         attachment_bytes=test_att_bytes,
                         attachment_filename=test_att_name,
+                        is_test=True,
                     )
                 if test_res["ok"]:
                     st.success(f"Test email sent to **{smtp_email}** with attachment **{test_att_name}**! Check your Gmail inbox.")
@@ -1249,5 +1950,13 @@ with tab_smtp:
                     st.error(test_res["message"])
 
     st.divider()
+    with st.expander("📖 Step-by-Step Google App Password Setup Guide", expanded=False):
+        for s in guide["steps"]:
+            st.markdown(f"**Step {s['step']}. {s['title']}**  \n{s['details']}")
+        st.info(
+            "**Important:** Google blocks regular Gmail passwords for SMTP. You MUST generate a **16-character App Password** at "
+            "[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) (requires 2-Step Verification enabled)."
+        )
+
     st.markdown("### 🛠️ Common Gmail SMTP Errors & Fixes")
     st.dataframe(pd.DataFrame(guide["troubleshooting"]), width="stretch", hide_index=True)

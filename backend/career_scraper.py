@@ -55,7 +55,15 @@ HR_EMAIL_PRIORITY_PREFIXES = (
 
 IGNORED_EMAIL_SUBSTRINGS = (
     "example.com",
+    "example.org",
+    "example.net",
     "domain.com",
+    "yourdomain.com",
+    "yoursite.com",
+    "company.com",
+    "website.com",
+    "email.com",
+    "test.com",
     "sentry.io",
     "wixpress",
     "noreply",
@@ -72,6 +80,25 @@ IGNORED_EMAIL_SUBSTRINGS = (
     ".webp",
     ".gif",
 )
+
+LOW_PRIORITY_EMAIL_TOKENS = {
+    "invest",
+    "investor",
+    "investors",
+    "ir",
+    "sales",
+    "marketing",
+    "billing",
+    "invoice",
+    "press",
+    "media",
+    "legal",
+    "complaints",
+    "appointments",
+    "itsupport",
+    "ithelp",
+    "helpdesk",
+}
 
 # Medical/Lab/Academic keywords used to spot relevant job postings on career pages
 RELEVANT_MEDICAL_TERMS = {
@@ -160,7 +187,7 @@ def _decode_cf_email(hex_str: str) -> str:
         return ""
 
 
-def _extract_emails_from_text(text: str, html: str = "") -> list[str]:
+def _extract_emails_from_text(text: str, html: str = "", website_url: str = "") -> list[str]:
     found = set(EMAIL_REGEX.findall(text or ""))
     if html:
         for m in re.findall(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,10})", html, re.I):
@@ -170,20 +197,33 @@ def _extract_emails_from_text(text: str, html: str = "") -> list[str]:
             if EMAIL_REGEX.fullmatch(decoded):
                 found.add(decoded)
     cleaned: list[str] = []
-    for email in found:
-        low = email.lower()
+    for email_addr in found:
+        low = email_addr.lower()
         if any(bad in low for bad in IGNORED_EMAIL_SUBSTRINGS):
             continue
-        if len(email) > 80:
+        if len(email_addr) > 80:
             continue
-        cleaned.append(email)
+        cleaned.append(email_addr)
 
-    def email_rank(em: str) -> tuple[int, str]:
-        local = em.split("@", 1)[0].lower()
+    def email_rank(em: str) -> tuple[int, int, str]:
+        local, dom = em.split("@", 1)
+        local_low = local.lower()
+        tokens = [t for t in re.split(r"[._\-+]+", local_low) if t]
+        token_set = set(tokens)
+
+        # Prefer emails belonging to the institution's own domain
+        org_penalty = 0 if (not website_url or _same_organization_domain(f"https://{dom}", website_url)) else 1
+
+        # Strongly deprioritize investor/sales/billing/media addresses
+        if token_set & LOW_PRIORITY_EMAIL_TOKENS:
+            return (2, 100, em.lower())
+
+        # Whole-token match so 'hr' never matches personal names like 'aghrir' or 'alshehri'
         for idx, pref in enumerate(HR_EMAIL_PRIORITY_PREFIXES):
-            if pref in local:
-                return (idx, em.lower())
-        return (len(HR_EMAIL_PRIORITY_PREFIXES) + 1, em.lower())
+            if pref in token_set or (len(pref) >= 5 and local_low.startswith(pref)):
+                return (org_penalty, idx, em.lower())
+
+        return (org_penalty, len(HR_EMAIL_PRIORITY_PREFIXES) + 5, em.lower())
 
     return sorted(set(cleaned), key=email_rank)
 
@@ -563,9 +603,15 @@ def _crawl_single_institution(
                     emails_collected.extend(_extract_emails_from_text(career_soup.get_text(" "), ch))
                     break
 
-    # Rank deduplicated emails (HR/careers prioritized)
-    ranked_emails = _extract_emails_from_text(" ".join(emails_collected))
-    primary_email = ranked_emails[0] if ranked_emails else ""
+    # Rank deduplicated emails (HR/careers prioritized, whole-token matched, institution domain preferred)
+    ranked_emails = _extract_emails_from_text(" ".join(emails_collected), website_url=website)
+    # Do not select a known non-HR address (e.g., invest@) as primary HR email if better ones are missing
+    primary_email = ""
+    for candidate_em in ranked_emails:
+        local_toks = set(re.split(r"[._\-+]+", candidate_em.split("@", 1)[0].lower()))
+        if not (local_toks & LOW_PRIORITY_EMAIL_TOKENS):
+            primary_email = candidate_em
+            break
 
     final_career_url = career_url or website
     results: list[dict[str, Any]] = []

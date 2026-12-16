@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 import smtplib
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from backend.config import BASE_DIR, SMTP_APP_PASSWORD, SMTP_EMAIL, SMTP_HOST, SMTP_PORT
+from backend.config import BASE_DIR, get_smtp_config
 
 
 def get_smtp_setup_guide() -> dict[str, Any]:
@@ -105,6 +106,8 @@ def save_smtp_to_local_env(
             new_lines.append(f"{k}={v}")
 
     env_path.write_text("\n".join(new_lines).strip() + "\n", encoding="utf-8")
+    for k, v in updates.items():
+        os.environ[k] = v
     return {"ok": True, "path": str(env_path), "message": f"Saved SMTP settings safely to local {env_path.name} (gitignored)."}
 
 
@@ -113,14 +116,15 @@ class GmailMailer:
         self,
         smtp_email: str | None = None,
         smtp_password: str | None = None,
-        smtp_host: str = SMTP_HOST,
-        smtp_port: int = SMTP_PORT,
+        smtp_host: str | None = None,
+        smtp_port: int | None = None,
     ) -> None:
-        self.smtp_email = (smtp_email or SMTP_EMAIL or "").strip()
+        cfg = get_smtp_config()
+        self.smtp_email = (smtp_email or cfg["smtp_email"] or "").strip()
         # Strip accidental spaces in Google's 16-char app password display format
-        self.smtp_password = (smtp_password or SMTP_APP_PASSWORD or "").replace(" ", "").strip()
-        self.smtp_host = (smtp_host or "smtp.gmail.com").strip()
-        self.smtp_port = int(smtp_port or 587)
+        self.smtp_password = (smtp_password or cfg["smtp_password"] or "").replace(" ", "").strip()
+        self.smtp_host = (smtp_host or cfg["smtp_host"] or "smtp.gmail.com").strip()
+        self.smtp_port = int(smtp_port or cfg["smtp_port"] or 587)
 
     def _validate_creds(self) -> tuple[bool, str]:
         if not self.smtp_email or "@" not in self.smtp_email:

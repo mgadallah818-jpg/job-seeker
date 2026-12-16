@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from dotenv import load_dotenv
+from typing import Any
+from dotenv import dotenv_values, load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(BASE_DIR / ".env")
+ENV_PATH = BASE_DIR / ".env"
+load_dotenv(ENV_PATH)
 
 DATA_DIR = BASE_DIR / "data"
 OUTPUTS_DIR = BASE_DIR / "outputs"
@@ -16,7 +18,7 @@ OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATA_DIR / "job_seeker.db"
 
-DEFAULT_CV_FILENAME = "Dr_Naglaa_Moustafa_Senior_Registrar_CV_ATS1.pdf"
+DEFAULT_CV_FILENAME = "Dr naglaa moustafa.pdf"
 DEFAULT_CV_PATH = BASE_DIR / DEFAULT_CV_FILENAME
 
 BACKEND_API_URL = os.getenv("BACKEND_API_URL", "http://127.0.0.1:8000")
@@ -25,6 +27,25 @@ SMTP_HOST = os.getenv("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
 SMTP_EMAIL = os.getenv("SMTP_EMAIL", "")
 SMTP_APP_PASSWORD = os.getenv("SMTP_APP_PASSWORD", "")
+
+
+def get_smtp_config() -> dict[str, Any]:
+    """Read the latest SMTP configuration from local .env and environment variables."""
+    file_vals = dotenv_values(ENV_PATH) if ENV_PATH.exists() else {}
+    host = (file_vals.get("SMTP_HOST") or os.getenv("SMTP_HOST") or "smtp.gmail.com").strip()
+    port_raw = (file_vals.get("SMTP_PORT") or os.getenv("SMTP_PORT") or "587").strip()
+    try:
+        port = int(port_raw)
+    except ValueError:
+        port = 587
+    email = (file_vals.get("SMTP_EMAIL") or os.getenv("SMTP_EMAIL") or "").strip()
+    password = (file_vals.get("SMTP_APP_PASSWORD") or os.getenv("SMTP_APP_PASSWORD") or "").replace(" ", "").strip()
+    return {
+        "smtp_host": host,
+        "smtp_port": port,
+        "smtp_email": email,
+        "smtp_password": password,
+    }
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").strip().lower()
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()

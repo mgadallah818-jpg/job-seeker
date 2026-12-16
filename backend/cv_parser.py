@@ -13,13 +13,19 @@ from pypdf import PdfReader
 
 SECTION_HEADERS = {
     "PROFESSIONAL PROFILE": "summary",
+    "PROFESSIONAL SUMMARY": "summary",
+    "EXECUTIVE SUMMARY": "summary",
     "PROFILE": "summary",
     "SUMMARY": "summary",
     "OBJECTIVE": "summary",
     "CORE COMPETENCIES": "competencies",
+    "CLINICAL EXPERTISE": "clinical_expertise",
+    "AREAS OF EXPERTISE": "clinical_expertise",
+    "EXPERTISE": "clinical_expertise",
     "SKILLS": "competencies",
     "KEY SKILLS": "competencies",
     "PROFESSIONAL EXPERIENCE": "experience",
+    "PROFESSIONAL EXPERIENCE (CONTINUED)": "experience",
     "WORK EXPERIENCE": "experience",
     "EXPERIENCE": "experience",
     "EMPLOYMENT HISTORY": "experience",
@@ -30,7 +36,10 @@ SECTION_HEADERS = {
     "EDUCATION": "education",
     "ACADEMIC QUALIFICATIONS": "education",
     "PROFESSIONAL REGISTRATION AND LICENSURE": "registrations",
+    "PROFESSIONAL REGISTRATION AND LICENCES": "registrations",
+    "PROFESSIONAL REGISTRATION AND LICENSES": "registrations",
     "LICENSURE": "registrations",
+    "LICENCES": "registrations",
     "CERTIFICATIONS AND LICENSES": "registrations",
     "REGISTRATIONS": "registrations",
     "PROFESSIONAL INTERESTS": "interests",
@@ -59,7 +68,9 @@ def extract_text_from_docx_bytes(data: bytes) -> tuple[str, int]:
 
 
 def _clean_line(line: str) -> str:
-    line = line.replace("\uf0b7", "•").replace("\u2022", "•").replace("\xa0", " ")
+    for bullet_ch in ("\uf0b7", "\uf0a7", "\u2022", "\u25cf", "\u25aa", "\u25e6", "\x7f"):
+        line = line.replace(bullet_ch, "•")
+    line = line.replace("\xa0", " ")
     return re.sub(r"\s+", " ", line).strip()
 
 
@@ -91,15 +102,22 @@ def parse_cv_text(
     filename: str = "cv.pdf",
     page_count: int = 1,
 ) -> dict[str, Any]:
-    raw_lines = [_clean_line(l) for l in raw_text.splitlines()]
-    lines = [l for l in raw_lines if l]
+    raw_split = raw_text.splitlines()
+    # Keep track of whether each line was originally indented (e.g., pypdf bullet lines like "  Performed...")
+    tagged_lines: list[tuple[str, bool]] = []
+    for rl in raw_split:
+        is_indented = bool(re.match(r"^\s{2,}\S", rl))
+        cleaned = _clean_line(rl)
+        if cleaned:
+            tagged_lines.append((cleaned, is_indented))
+    lines = [l for l, _ in tagged_lines]
 
     # Identify top header lines before the first recognized section
     header_lines: list[str] = []
-    sections: dict[str, list[str]] = {}
+    sections: dict[str, list[tuple[str, bool]]] = {}
     current_section: str | None = None
 
-    # First pass to guess name for footer filtering
+    # First pass to guess name for footer / running-header filtering
     name_guess = ""
     for l in lines[:5]:
         if re.search(r"@|\+?\d{7,}", l):
@@ -108,8 +126,11 @@ def parse_cv_text(
             name_guess = l
             break
 
-    for line in lines:
+    for line, is_indented in tagged_lines:
         if _is_footer_line(line, name_guess):
+            continue
+        # Skip repeated running page header containing only the candidate's name
+        if current_section is not None and name_guess and line.strip().lower() == name_guess.strip().lower():
             continue
         upper = line.upper().strip(" :")
         if upper in SECTION_HEADERS:
@@ -119,7 +140,7 @@ def parse_cv_text(
         if current_section is None:
             header_lines.append(line)
         else:
-            sections[current_section].append(line)
+            sections[current_section].append((line, is_indented))
 
     # Extract key contact & identity fields
     full_name = header_lines[0] if header_lines else "Candidate"
@@ -157,14 +178,21 @@ def parse_cv_text(
         if loc_m:
             location = loc_m.group(1).strip()
 
-    years_match = re.search(r"(\d+\+?)\s*(?:years?|yrs?)\s+of\s+experience", raw_text, flags=re.IGNORECASE)
+    years_match = re.search(
+        r"(\d+\+?)\s*(?:years?|yrs?)\s+(?:of\s+experience|in\s+[A-Za-z]+)",
+        raw_text,
+        flags=re.IGNORECASE,
+    )
     if not years_match:
         years_match = re.search(r"more than\s+(\d+)\s+years", raw_text, flags=re.IGNORECASE)
     years_experience = int(re.sub(r"\D", "", years_match.group(1))) if years_match else 0
 
-    summary = " ".join(sections.get("summary", [])).strip()
+    def _sec_texts(name: str) -> list[str]:
+        return [t for t, _ in sections.get(name, [])]
 
-    competencies_raw = " ".join(sections.get("competencies", []))
+    summary = " ".join(_sec_texts("summary")).strip()
+
+    competencies_raw = " ".join(_sec_texts("competencies"))
     core_competencies = [
         c.strip(" •;-")
         for c in re.split(r"\||•|;|,", competencies_raw)
@@ -173,20 +201,44 @@ def parse_cv_text(
 
     # Parse structured experience blocks
     experience = _parse_experience_section(sections.get("experience", []))
-    lab_experience = _parse_lab_experience_section(sections.get("lab_experience", []))
-    education = _parse_list_items(sections.get("education", []))
-    registrations = _parse_list_items(sections.get("registrations", []))
+    lab_experience = _parse_lab_experience_section(_sec_texts("lab_experience"))
+
+    # Parse CLINICAL EXPERTISE lines (e.g., "Immunology: Histocompatibility testing, ... and flow cytometry.")
+    expertise_lines = _sec_texts("clinical_expertise")
+    if expertise_lines:
+        for eline in expertise_lines:
+            if ":" in eline:
+                unit, items_str = eline.split(":", 1)
+                unit = unit.strip()
+                parts = [
+                    p.strip(" .;")
+                    for p in re.split(r",|;|\band\b", items_str)
+                    if len(p.strip(" .;")) > 2
+                ]
+                lab_experience.append({"unit": unit, "items": [items_str.strip()]})
+                if unit and unit not in core_competencies:
+                    core_competencies.append(unit)
+                for p in parts:
+                    p_cap = p[0].upper() + p[1:] if p else p
+                    if p_cap.lower() not in {c.lower() for c in core_competencies}:
+                        core_competencies.append(p_cap)
+            else:
+                if lab_experience:
+                    lab_experience[-1]["items"][-1] = f"{lab_experience[-1]['items'][-1]} {eline}"
+
+    education = _parse_list_items(_sec_texts("education"))
+    registrations = _parse_registrations(_sec_texts("registrations"))
     interests = [
         i.strip(" .;•")
-        for i in re.split(r";|\||,", " ".join(sections.get("interests", [])))
+        for i in re.split(r";|\||,", " ".join(_sec_texts("interests")))
         if len(i.strip(" .;•")) > 2
     ]
-    additional_info = " | ".join(sections.get("additional_info", [])).strip()
+    additional_info = " | ".join(_sec_texts("additional_info")).strip()
 
     # Check page 3 / trailing sparse page issue
     last_page_lines = 0
     if page_count > 1:
-        approx_tail = sections.get("additional_info", [])
+        approx_tail = _sec_texts("additional_info")
         last_page_lines = len(approx_tail)
 
     return {
@@ -227,7 +279,22 @@ def _parse_list_items(lines: list[str]) -> list[str]:
     return items
 
 
-def _parse_experience_section(lines: list[str]) -> list[dict[str, Any]]:
+def _parse_registrations(lines: list[str]) -> list[str]:
+    items: list[str] = []
+    for line in lines:
+        cleaned = line.lstrip("•-* ").strip()
+        if not cleaned:
+            continue
+        if line.startswith(("•", "-", "*")) or not items:
+            items.append(cleaned)
+        elif ":" in cleaned[:25] or re.match(r"^(Saudi|Egypt|Registered|Licensed|SCFHS|Board|Syndicate)", cleaned, re.I):
+            items.append(cleaned)
+        else:
+            items[-1] = f"{items[-1]} {cleaned}"
+    return items
+
+
+def _parse_experience_section(lines: list[tuple[str, bool]]) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     date_pattern = re.compile(
@@ -235,8 +302,8 @@ def _parse_experience_section(lines: list[str]) -> list[dict[str, Any]]:
         re.IGNORECASE,
     )
 
-    for line in lines:
-        if line.startswith(("•", "-", "*")):
+    for line, is_indented in lines:
+        if line.startswith(("•", "-", "*")) or is_indented:
             bullet = line.lstrip("•-* ").strip()
             if current is None:
                 current = {"title": "Experience", "dates": "", "organization": "", "bullets": []}

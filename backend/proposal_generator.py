@@ -143,19 +143,58 @@ def generate_job_proposal(
 
     contact_sig = " | ".join(p for p in [location, phone, email] if p)
 
-    email_body = (
-        f"{salutation}\n\n"
-        f"{opening_angle}\n"
-        f"{req_snippet_note}\n"
-        f"{bullet_block}\n\n"
-        f"I have attached my updated ATS-optimized Curriculum Vitae for your review. I would welcome the opportunity to discuss "
-        f"how my clinical pathology expertise, laboratory quality experience, and dedication to diagnostic excellence can add value to {institution_name}.\n\n"
-        f"Thank you for your time and consideration.\n\n"
-        f"Sincerely,\n"
-        f"{candidate_name}\n"
-        f"{cv_data.get('headline', '')}\n"
-        f"{contact_sig}"
-    )
+    # Dynamically extract primary organization(s) from CV experience
+    orgs = [
+        exp.get("organization", "").strip()
+        for exp in (cv_data.get("experience") or [])
+        if exp.get("organization", "").strip()
+    ]
+    primary_org_phrase = orgs[0] if orgs else "my clinical and academic institutions"
+
+    if tone == "Concise Direct Pitch":
+        short_bullets = "\n".join(f"• {h}" for h in highlights[:3])
+        email_body = (
+            f"{salutation}\n\n"
+            f"I am applying for the {clean_title} role at {institution_name}. "
+            f"I bring {years}+ years in Clinical Pathology & Laboratory Medicine"
+            + (f" ({license_info})" if license_info else "")
+            + ", ready to contribute immediately.\n\n"
+            f"Core Fit:\n{short_bullets}\n\n"
+            f"My ATS-optimized CV is attached. I would appreciate the opportunity to speak briefly about how I can support {institution_name}.\n\n"
+            f"Best regards,\n"
+            f"{candidate_name}\n"
+            f"{contact_sig}"
+        )
+    elif tone == "Academic Faculty":
+        email_body = (
+            f"{salutation}\n\n"
+            f"I am pleased to submit my academic and clinical candidacy for the {clean_title} appointment at {institution_name}. "
+            f"Combining an MD in Clinical Pathology, university faculty teaching experience, and over {years} years of "
+            f"university hospital diagnostic laboratory practice, I am committed to advancing medical education, curriculum delivery, "
+            f"and evidence-based diagnostic medicine.\n"
+            f"{req_snippet_note}\n"
+            f"{bullet_block}\n\n"
+            f"Please find my attached Curriculum Vitae detailing my teaching record, clinical laboratory leadership, and licensure. "
+            f"I would welcome the opportunity to discuss how I can contribute to your department's academic and clinical mission.\n\n"
+            f"Respectfully,\n"
+            f"{candidate_name}\n"
+            f"{cv_data.get('headline', '')}\n"
+            f"{contact_sig}"
+        )
+    else:
+        email_body = (
+            f"{salutation}\n\n"
+            f"{opening_angle}\n"
+            f"{req_snippet_note}\n"
+            f"{bullet_block}\n\n"
+            f"I have attached my updated ATS-optimized Curriculum Vitae for your review. I would welcome the opportunity to discuss "
+            f"how my clinical pathology expertise, laboratory quality experience, and dedication to diagnostic excellence can add value to {institution_name}.\n\n"
+            f"Thank you for your time and consideration.\n\n"
+            f"Sincerely,\n"
+            f"{candidate_name}\n"
+            f"{cv_data.get('headline', '')}\n"
+            f"{contact_sig}"
+        )
 
     cover_letter = (
         f"{candidate_name}\n"
@@ -166,8 +205,8 @@ def generate_job_proposal(
         f"Position: {clean_title}\n\n"
         f"{salutation}\n\n"
         f"{opening_angle}\n\n"
-        f"Throughout my clinical and academic career at Zagazig University Hospitals and the Department of Clinical Pathology, "
-        f"I have built deep practical competence across all core laboratory disciplines, ensuring accurate diagnostic interpretation, "
+        f"Throughout my clinical and academic career at {primary_org_phrase}, "
+        f"I have built deep practical competence across core laboratory disciplines, ensuring accurate diagnostic interpretation, "
         f"timely clinical consultation, and strict adherence to quality standards.\n"
         f"{req_snippet_note}\n"
         f"{bullet_block}\n\n"

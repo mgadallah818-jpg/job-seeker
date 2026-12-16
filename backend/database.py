@@ -15,6 +15,10 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def normalize_email(email: str | None) -> str:
+    return (email or "").strip().lower()
+
+
 class JobDatabase:
     def __init__(self, db_path: Path = DB_PATH) -> None:
         self.db_path = db_path
@@ -64,6 +68,50 @@ class JobDatabase:
                     error_message TEXT DEFAULT '',
                     sent_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS sent_recipients (
+                    recipient_email_lower TEXT PRIMARY KEY,
+                    recipient_email TEXT NOT NULL,
+                    institution_name TEXT DEFAULT '',
+                    last_subject TEXT DEFAULT '',
+                    last_job_id INTEGER,
+                    send_count INTEGER DEFAULT 1,
+                    first_sent_at TEXT NOT NULL,
+                    last_sent_at TEXT NOT NULL,
+                    delivery_status TEXT DEFAULT 'Sent',
+                    bounce_reason TEXT DEFAULT ''
+                );
+                """
+            )
+            # Safe migration for existing sent_recipients tables
+            sr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sent_recipients)").fetchall()}
+            if "delivery_status" not in sr_cols:
+                conn.execute("ALTER TABLE sent_recipients ADD COLUMN delivery_status TEXT DEFAULT 'Sent'")
+            if "bounce_reason" not in sr_cols:
+                conn.execute("ALTER TABLE sent_recipients ADD COLUMN bounce_reason TEXT DEFAULT ''")
+            # Backfill sent_recipients from any historical non-test Sent logs
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sent_recipients (
+                    recipient_email_lower, recipient_email, institution_name,
+                    last_subject, last_job_id, send_count, first_sent_at, last_sent_at
+                )
+                SELECT
+                    lower(trim(el.recipient_email)),
+                    trim(el.recipient_email),
+                    COALESCE(j.institution_name, ''),
+                    el.subject,
+                    el.job_id,
+                    COUNT(*),
+                    MIN(el.sent_at),
+                    MAX(el.sent_at)
+                FROM email_logs el
+                LEFT JOIN jobs j ON j.id = el.job_id
+                WHERE el.status = 'Sent'
+                  AND trim(el.recipient_email) != ''
+                  AND el.subject NOT LIKE '[SMTP Test]%'
+                  AND el.subject NOT LIKE '[Verified]%'
+                GROUP BY lower(trim(el.recipient_email))
                 """
             )
 
@@ -128,7 +176,22 @@ class JobDatabase:
         query += " ORDER BY match_score DESC, id DESC"
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
-        return [self._row_to_dict(r) for r in rows]
+            sent_rows = conn.execute(
+                "SELECT recipient_email_lower, last_sent_at, delivery_status, bounce_reason FROM sent_recipients"
+            ).fetchall()
+        sent_map = {r["recipient_email_lower"]: dict(r) for r in sent_rows}
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            d = self._row_to_dict(r)
+            norm = normalize_email(d.get("hr_email"))
+            sr = sent_map.get(norm) if norm else None
+            d["email_already_sent"] = bool(sr)
+            d["email_bounced"] = bool(sr and sr.get("delivery_status") == "Bounced")
+            d["bounce_reason"] = (sr.get("bounce_reason") or "") if sr else ""
+            if sr and not d.get("sent_at"):
+                d["sent_at"] = sr["last_sent_at"]
+            items.append(d)
+        return items
 
     def get_job(self, job_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -160,6 +223,108 @@ class JobDatabase:
             cur = conn.execute("DELETE FROM jobs WHERE lower(city) = lower(?)", (city.strip(),))
             return cur.rowcount
 
+    def has_sent_to(self, recipient_email: str) -> dict[str, Any] | None:
+        """Return saved sent-recipient record if this email was already contacted."""
+        norm = normalize_email(recipient_email)
+        if not norm:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM sent_recipients WHERE recipient_email_lower = ?",
+                (norm,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_sent_recipient(
+        self,
+        recipient_email: str,
+        institution_name: str = "",
+        subject: str = "",
+        job_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Save or update a recipient email in the persistent duplicate-protection table."""
+        clean = (recipient_email or "").strip()
+        norm = normalize_email(clean)
+        if not norm or "@" not in norm:
+            return None
+        now = _now_iso()
+        with self._connect() as conn:
+            inst = institution_name.strip()
+            if not inst and job_id is not None:
+                jrow = conn.execute("SELECT institution_name FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if jrow:
+                    inst = jrow["institution_name"] or ""
+            conn.execute(
+                """
+                INSERT INTO sent_recipients (
+                    recipient_email_lower, recipient_email, institution_name,
+                    last_subject, last_job_id, send_count, first_sent_at, last_sent_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(recipient_email_lower) DO UPDATE SET
+                    recipient_email=excluded.recipient_email,
+                    institution_name=CASE WHEN excluded.institution_name != '' THEN excluded.institution_name ELSE sent_recipients.institution_name END,
+                    last_subject=CASE WHEN excluded.last_subject != '' THEN excluded.last_subject ELSE sent_recipients.last_subject END,
+                    last_job_id=COALESCE(excluded.last_job_id, sent_recipients.last_job_id),
+                    send_count=sent_recipients.send_count + 1,
+                    last_sent_at=excluded.last_sent_at
+                """,
+                (norm, clean, inst, subject.strip(), job_id, now, now),
+            )
+        return self.has_sent_to(norm)
+
+    def list_sent_recipients(self, limit: int = 500) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sent_recipients ORDER BY last_sent_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_recipient_bounced(self, recipient_email: str, bounce_reason: str = "") -> dict[str, Any] | None:
+        """Mark an email address as Bounced so the app warns/blocks future sends and updates job status."""
+        clean = (recipient_email or "").strip()
+        norm = normalize_email(clean)
+        if not norm or "@" not in norm:
+            return None
+        now = _now_iso()
+        reason = (bounce_reason or "Delivery failed (bounced by recipient mail server).").strip()[:300]
+        with self._connect() as conn:
+            jrow = conn.execute(
+                "SELECT id, institution_name FROM jobs WHERE lower(trim(hr_email)) = ? LIMIT 1",
+                (norm,),
+            ).fetchone()
+            inst = jrow["institution_name"] if jrow else ""
+            jid = jrow["id"] if jrow else None
+            conn.execute(
+                """
+                INSERT INTO sent_recipients (
+                    recipient_email_lower, recipient_email, institution_name,
+                    last_subject, last_job_id, send_count, first_sent_at, last_sent_at,
+                    delivery_status, bounce_reason
+                ) VALUES (?, ?, ?, '', ?, 1, ?, ?, 'Bounced', ?)
+                ON CONFLICT(recipient_email_lower) DO UPDATE SET
+                    delivery_status='Bounced',
+                    bounce_reason=excluded.bounce_reason
+                """,
+                (norm, clean, inst, jid, now, now, reason),
+            )
+            conn.execute(
+                "UPDATE jobs SET status = 'Bounced' WHERE lower(trim(hr_email)) = ?",
+                (norm,),
+            )
+        return self.has_sent_to(norm)
+
+    def remove_sent_recipient(self, recipient_email: str) -> bool:
+        norm = normalize_email(recipient_email)
+        if not norm:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM sent_recipients WHERE recipient_email_lower = ?",
+                (norm,),
+            )
+            return cur.rowcount > 0
+
     def log_email(
         self,
         job_id: int | None,
@@ -168,6 +333,8 @@ class JobDatabase:
         attachment_name: str,
         status: str,
         error_message: str = "",
+        is_test: bool = False,
+        institution_name: str = "",
     ) -> None:
         now = _now_iso()
         with self._connect() as conn:
@@ -190,6 +357,13 @@ class JobDatabase:
                         "UPDATE jobs SET status = 'Failed' WHERE id = ?",
                         (job_id,),
                     )
+        if status == "Sent" and not is_test:
+            self.record_sent_recipient(
+                recipient_email=recipient_email,
+                institution_name=institution_name,
+                subject=subject,
+                job_id=job_id,
+            )
 
     def list_email_logs(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as conn:
