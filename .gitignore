@@ -1,0 +1,30 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets (NEVER commit SMTP passwords, API keys, or tokens)
+.env
+.env.local
+*.secret
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Local SQLite database and generated outputs
+data/
+outputs/
+*.db
+*.sqlite3
+
+# Streamlit local secrets
+.streamlit/secrets.toml
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
