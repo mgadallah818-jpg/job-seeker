@@ -23,7 +23,7 @@ from backend.cv_parser import parse_cv_bytes, parse_cv_file
 from backend.database import JobDatabase
 from backend.job_titles import generate_job_titles
 from backend.llm_client import LLMClient
-from backend.mailer import GmailMailer
+from backend.mailer import GmailMailer, get_smtp_setup_guide, save_smtp_to_local_env
 from backend.proposal_generator import generate_job_proposal
 
 app = FastAPI(
@@ -237,6 +237,21 @@ def api_generate_proposal(req: ProposalRequest) -> dict[str, Any]:
             status="Proposal Ready",
         )
     return prop
+
+
+@app.get("/email/smtp-guide")
+def api_smtp_guide() -> dict[str, Any]:
+    return get_smtp_setup_guide()
+
+
+@app.post("/email/save-env")
+def api_save_smtp_env(req: SMTPTestRequest) -> dict[str, Any]:
+    return save_smtp_to_local_env(
+        smtp_email=req.smtp_email,
+        smtp_password=req.smtp_password,
+        smtp_host=req.smtp_host,
+        smtp_port=req.smtp_port,
+    )
 
 
 @app.post("/email/test")

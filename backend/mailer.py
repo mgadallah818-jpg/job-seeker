@@ -8,7 +8,104 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from backend.config import SMTP_APP_PASSWORD, SMTP_EMAIL, SMTP_HOST, SMTP_PORT
+from backend.config import BASE_DIR, SMTP_APP_PASSWORD, SMTP_EMAIL, SMTP_HOST, SMTP_PORT
+
+
+def get_smtp_setup_guide() -> dict[str, Any]:
+    """Return structured step-by-step instructions for sending emails via Gmail SMTP."""
+    return {
+        "provider": "Gmail SMTP",
+        "recommended_host": "smtp.gmail.com",
+        "recommended_ports": [
+            {"port": 587, "security": "STARTTLS (Recommended)"},
+            {"port": 465, "security": "SSL/TLS (Fallback if 587 is blocked by firewall)"},
+        ],
+        "steps": [
+            {
+                "step": 1,
+                "title": "Enable 2-Step Verification on your Google Account",
+                "details": "Open https://myaccount.google.com/security -> 'How you sign in to Google' -> turn ON '2-Step Verification'.",
+            },
+            {
+                "step": 2,
+                "title": "Generate a 16-Character Gmail App Password",
+                "details": (
+                    "Open https://myaccount.google.com/apppasswords, enter an app name such as 'Job Seeker', "
+                    "click Create, and copy the 16-character password (e.g., 'abcd efgh ijkl mnop'). "
+                    "Do NOT use your regular Gmail login password."
+                ),
+            },
+            {
+                "step": 3,
+                "title": "Enter Credentials in Sidebar or Save to Local .env",
+                "details": (
+                    "Paste your Gmail address and the 16-character App Password in the sidebar (spaces are stripped automatically). "
+                    "Optionally save them to the local .env file (gitignored, never pushed to GitHub)."
+                ),
+            },
+            {
+                "step": 4,
+                "title": "Test Connection & Send a Test Email to Yourself",
+                "details": (
+                    "Click 'Test Gmail SMTP Connection' to verify login, then click 'Send Test Email to Myself (with CV)' "
+                    "to verify the email and PDF attachment arrive cleanly in your inbox before applying to hospitals/labs/universities."
+                ),
+            },
+        ],
+        "troubleshooting": [
+            {
+                "error": "535 Authentication Failed / Username and Password not accepted",
+                "fix": "You used your normal Gmail password instead of a 16-character App Password, or 2-Step Verification is not enabled.",
+            },
+            {
+                "error": "Connection timed out on port 587",
+                "fix": "Your network or ISP may block port 587. Switch Port to 465 (SSL) and test again.",
+            },
+            {
+                "error": "Daily sending quota exceeded",
+                "fix": "Personal Gmail accounts allow ~500 emails/day. Send in moderate batches (10–30 at a time).",
+            },
+        ],
+    }
+
+
+def save_smtp_to_local_env(
+    smtp_email: str,
+    smtp_password: str,
+    smtp_host: str = "smtp.gmail.com",
+    smtp_port: int = 587,
+) -> dict[str, Any]:
+    """Persist SMTP settings to local gitignored .env file without touching other keys."""
+    env_path = BASE_DIR / ".env"
+    existing_lines: list[str] = []
+    if env_path.exists():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    updates = {
+        "SMTP_HOST": (smtp_host or "smtp.gmail.com").strip(),
+        "SMTP_PORT": str(int(smtp_port or 587)),
+        "SMTP_EMAIL": (smtp_email or "").strip(),
+        "SMTP_APP_PASSWORD": (smtp_password or "").replace(" ", "").strip(),
+    }
+
+    written_keys: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            k = stripped.split("=", 1)[0].strip()
+            if k in updates:
+                new_lines.append(f"{k}={updates[k]}")
+                written_keys.add(k)
+                continue
+        new_lines.append(line)
+
+    for k, v in updates.items():
+        if k not in written_keys:
+            new_lines.append(f"{k}={v}")
+
+    env_path.write_text("\n".join(new_lines).strip() + "\n", encoding="utf-8")
+    return {"ok": True, "path": str(env_path), "message": f"Saved SMTP settings safely to local {env_path.name} (gitignored)."}
 
 
 class GmailMailer:

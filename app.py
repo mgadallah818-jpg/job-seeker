@@ -31,7 +31,7 @@ from backend.cv_parser import parse_cv_bytes, parse_cv_file
 from backend.database import JobDatabase
 from backend.job_titles import generate_job_titles
 from backend.llm_client import LLMClient
-from backend.mailer import GmailMailer
+from backend.mailer import GmailMailer, get_smtp_setup_guide, save_smtp_to_local_env
 from backend.proposal_generator import generate_job_proposal
 
 st.set_page_config(
@@ -276,6 +276,30 @@ class BackendClient:
             pass
         return GmailMailer(email, password, host, port).test_connection()
 
+    def save_smtp_env(self, email: str, password: str, host: str, port: int) -> dict[str, Any]:
+        payload = {
+            "smtp_email": email,
+            "smtp_password": password,
+            "smtp_host": host,
+            "smtp_port": port,
+        }
+        try:
+            r = httpx.post(f"{self.base_url}/email/save-env", json=payload, timeout=10.0)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return save_smtp_to_local_env(email, password, host, port)
+
+    def get_smtp_guide(self) -> dict[str, Any]:
+        try:
+            r = httpx.get(f"{self.base_url}/email/smtp-guide", timeout=5.0)
+            if r.status_code == 200:
+                return r.json()
+        except Exception:
+            pass
+        return get_smtp_setup_guide()
+
     def send_email(
         self,
         smtp_email: str,
@@ -429,6 +453,8 @@ with st.sidebar:
         else:
             st.error(res["message"])
 
+    st.caption("Need help? Open **Tab 6: Gmail SMTP Setup & Test** for step-by-step instructions & test sending.")
+
     st.divider()
     with st.expander("🤖 Optional AI / LLM Boost", expanded=False):
         st.caption(
@@ -464,13 +490,14 @@ if not cv:
 # ---------------------------------------------------------------------------
 # Main Tabs
 # ---------------------------------------------------------------------------
-tab_cv, tab_search, tab_jobs, tab_ats, tab_proposal = st.tabs(
+tab_cv, tab_search, tab_jobs, tab_ats, tab_proposal, tab_smtp = st.tabs(
     [
         "1️⃣ CV & Job Titles",
         "2️⃣ City Direct Career Search",
         "3️⃣ Found Jobs Table & Send",
         "4️⃣ ATS CV Enhancer",
         "5️⃣ Custom Proposal Generator",
+        "6️⃣ Gmail SMTP Setup & Test",
     ]
 )
 
@@ -763,14 +790,18 @@ with tab_jobs:
                     key=f"tone_{selected_job_id}",
                 )
 
+                subj_key = f"subj_in_{selected_job_id}"
+                body_key = f"body_in_{selected_job_id}"
+                cl_key = f"cl_in_{selected_job_id}"
+
                 b_col1, b_col2 = st.columns(2)
                 with b_col1:
-                    if st.button("💾 Save Email / Req Changes", width="stretch"):
+                    if st.button("💾 Save Email / Req Changes", key=f"save_btn_{selected_job_id}", width="stretch"):
                         api.update_job(selected_job_id, hr_email=recipient_email, requirements=edited_requirements)
-                        st.success("Saved changes to database.")
+                        st.toast("Saved HR email & requirements!", icon="💾")
                         st.rerun()
                 with b_col2:
-                    if st.button("✨ Generate Tailored Proposal", type="primary", width="stretch"):
+                    if st.button("✨ Generate Tailored Proposal", key=f"gen_prop_btn_{selected_job_id}", type="primary", width="stretch"):
                         with st.spinner("Generating proposal matched to job requirements..."):
                             api.update_job(selected_job_id, hr_email=recipient_email, requirements=edited_requirements)
                             prop = api.generate_proposal(
@@ -783,29 +814,45 @@ with tab_jobs:
                                 job_id=selected_job_id,
                                 llm_cfg=llm_cfg,
                             )
-                            st.session_state[f"prop_subj_{selected_job_id}"] = prop["subject"]
-                            st.session_state[f"prop_body_{selected_job_id}"] = prop["email_body"]
-                            st.session_state[f"prop_cl_{selected_job_id}"] = prop["cover_letter"]
-                        st.success("Tailored proposal generated!")
+                            # Update widget keys directly BEFORE they are rendered in j_right
+                            st.session_state[subj_key] = prop["subject"]
+                            st.session_state[body_key] = prop["email_body"]
+                            st.session_state[cl_key] = prop["cover_letter"]
+                            st.session_state[f"prop_notice_{selected_job_id}"] = True
+                        st.toast("Tailored proposal generated!", icon="✨")
                         st.rerun()
 
             with j_right:
-                default_subj = st.session_state.get(
-                    f"prop_subj_{selected_job_id}",
-                    sel_job.get("proposal_subject") or f"Application for {sel_job['job_title']} – {cv.get('full_name', '')}",
-                )
-                default_body = st.session_state.get(
-                    f"prop_body_{selected_job_id}",
-                    sel_job.get("proposal_body") or "",
-                )
-                email_subject = st.text_input("Email Subject", value=default_subj, key=f"subj_in_{selected_job_id}")
+                if subj_key not in st.session_state:
+                    st.session_state[subj_key] = (
+                        sel_job.get("proposal_subject")
+                        or f"Application for {sel_job['job_title']} – {cv.get('full_name', '')}"
+                    )
+                if body_key not in st.session_state:
+                    st.session_state[body_key] = sel_job.get("proposal_body") or ""
+                if cl_key not in st.session_state:
+                    st.session_state[cl_key] = sel_job.get("cover_letter") or ""
+
+                if st.session_state.pop(f"prop_notice_{selected_job_id}", False):
+                    st.success("Tailored proposal generated and filled below! Review/edit, then send via Gmail SMTP.")
+
+                email_subject = st.text_input("Email Subject", key=subj_key)
                 email_body = st.text_area(
                     "Email Proposal Body (editable before sending)",
-                    value=default_body,
                     height=260,
-                    key=f"body_in_{selected_job_id}",
+                    key=body_key,
                     placeholder="Click 'Generate Tailored Proposal' on the left or write your proposal here...",
                 )
+                if st.session_state.get(cl_key):
+                    with st.expander("📄 View / Download Formal Cover Letter", expanded=False):
+                        st.text_area("Formal Cover Letter", height=220, key=cl_key)
+                        st.download_button(
+                            "⬇️ Download Cover Letter (.txt)",
+                            data=st.session_state[cl_key].encode("utf-8"),
+                            file_name=f"Cover_Letter_{sel_job['institution_name'][:35].replace(' ', '_')}.txt",
+                            mime="text/plain",
+                            key=f"dl_cl_{selected_job_id}",
+                        )
 
                 # Choose which CV attachment to send
                 att_options = [f"Original CV ({st.session_state.cv_filename})"]
@@ -1038,7 +1085,7 @@ with tab_proposal:
             st.error("Please provide both Institution Name and Target Job Title.")
         else:
             with st.spinner("Crafting tailored proposal & cover letter..."):
-                st.session_state.standalone_proposal = api.generate_proposal(
+                sp = api.generate_proposal(
                     cv_data=cv,
                     institution_name=p_inst.strip(),
                     job_title=p_title.strip(),
@@ -1048,19 +1095,159 @@ with tab_proposal:
                     job_id=None,
                     llm_cfg=llm_cfg,
                 )
+                st.session_state.standalone_proposal = sp
+                st.session_state["sp_subj"] = sp["subject"]
+                st.session_state["sp_email"] = sp["email_body"]
+                st.session_state["sp_cl"] = sp["cover_letter"]
+            st.success("Custom proposal & formal cover letter generated!")
 
     if st.session_state.get("standalone_proposal"):
         sp = st.session_state.standalone_proposal
-        st.text_input("Generated Email Subject", value=sp["subject"], key="sp_subj")
+        st.session_state.setdefault("sp_subj", sp["subject"])
+        st.session_state.setdefault("sp_email", sp["email_body"])
+        st.session_state.setdefault("sp_cl", sp["cover_letter"])
+
+        sp_subj_val = st.text_input("Generated Email Subject", key="sp_subj")
         c_em, c_cl = st.columns(2)
         with c_em:
-            st.text_area("Application Email Proposal", value=sp["email_body"], height=320, key="sp_email")
+            sp_email_val = st.text_area("Application Email Proposal", height=320, key="sp_email")
         with c_cl:
-            st.text_area("Formal Cover Letter", value=sp["cover_letter"], height=320, key="sp_cl")
+            sp_cl_val = st.text_area("Formal Cover Letter", height=320, key="sp_cl")
 
         st.download_button(
             "⬇️ Download Formal Cover Letter (.txt)",
-            data=sp["cover_letter"].encode("utf-8"),
+            data=sp_cl_val.encode("utf-8"),
             file_name=f"Cover_Letter_{(p_inst or 'Application').replace(' ', '_')}.txt",
             mime="text/plain",
         )
+
+        st.divider()
+        st.markdown("#### 📨 Send This Custom Proposal Directly via Gmail SMTP")
+        sp_rec_col, sp_att_col = st.columns([1.2, 1.3])
+        with sp_rec_col:
+            sp_recipient = st.text_input("Recipient HR Email", placeholder="careers@hospital.com", key="sp_recipient")
+        with sp_att_col:
+            sp_att_opts = [f"Original CV ({st.session_state.cv_filename})"]
+            if st.session_state.ats_result is not None:
+                sp_att_opts.insert(0, "ATS-Enhanced CV (2-Page PDF)")
+            sp_att_choice = st.radio("Attachment", sp_att_opts, horizontal=True, key="sp_att_choice")
+
+        if st.button("📨 Send Custom Proposal + CV Now", type="primary", width="stretch"):
+            if not sp_recipient.strip() or "@" not in sp_recipient:
+                st.error("Please enter a valid recipient email address.")
+            elif not smtp_email or not smtp_password:
+                st.error("Please configure your Gmail Address & 16-char App Password in the sidebar (see Tab 6 for step-by-step setup).")
+            else:
+                if "ATS-Enhanced CV" in sp_att_choice and st.session_state.ats_result:
+                    att_b = st.session_state.ats_result["pdf_bytes"]
+                    att_n = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
+                else:
+                    att_b = st.session_state.cv_bytes
+                    att_n = st.session_state.cv_filename
+                with st.spinner(f"Sending email to {sp_recipient}..."):
+                    res = api.send_email(
+                        smtp_email=smtp_email,
+                        smtp_password=smtp_password,
+                        smtp_host=smtp_host,
+                        smtp_port=int(smtp_port),
+                        recipient_email=sp_recipient.strip(),
+                        subject=sp_subj_val,
+                        body=sp_email_val,
+                        job_id=None,
+                        reply_to=cv.get("email") or smtp_email,
+                        cc_self=cc_self,
+                        attachment_bytes=att_b,
+                        attachment_filename=att_n,
+                    )
+                if res["ok"]:
+                    st.success(res["message"])
+                else:
+                    st.error(res["message"])
+
+
+# ===========================================================================
+# TAB 6: GMAIL SMTP SETUP GUIDE, DIAGNOSTICS & SELF-TEST
+# ===========================================================================
+with tab_smtp:
+    st.subheader("📧 How to Send Applications via Gmail SMTP (Step-by-Step Guide & Live Test)")
+    guide = api.get_smtp_guide()
+
+    # Live status check of current sidebar SMTP inputs
+    clean_pw = (smtp_password or "").replace(" ", "")
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    sc1.metric("Gmail Address", "Ready ✅" if ("@" in (smtp_email or "")) else "Missing ❌")
+    sc2.metric("App Password (16 chars)", "Ready ✅" if len(clean_pw) == 16 else f"{len(clean_pw)}/16 chars ⚠️")
+    sc3.metric("SMTP Server", smtp_host or "smtp.gmail.com")
+    sc4.metric("SMTP Port", f"{int(smtp_port)} ({'STARTTLS' if int(smtp_port) == 587 else 'SSL' if int(smtp_port) == 465 else 'Custom'})")
+
+    st.markdown("### Step-by-Step Setup")
+    for s in guide["steps"]:
+        st.markdown(f"**Step {s['step']}. {s['title']}**  \n{s['details']}")
+
+    st.info(
+        "**Important:** Google blocks regular Gmail passwords for SMTP. You MUST generate a **16-character App Password** at "
+        "[myaccount.google.com/apppasswords](https://myaccount.google.com/apppasswords) (requires 2-Step Verification enabled)."
+    )
+
+    st.divider()
+    st.markdown("### 🧪 Verify & Send a Live Test Email to Yourself")
+    t_col1, t_col2, t_col3 = st.columns(3)
+
+    with t_col1:
+        if st.button("🔌 1. Test SMTP Login Only", width="stretch"):
+            with st.spinner("Connecting to Gmail SMTP..."):
+                res = api.test_smtp(smtp_email, smtp_password, smtp_host, int(smtp_port))
+            if res["ok"]:
+                st.success(res["message"])
+            else:
+                st.error(res["message"])
+
+    with t_col2:
+        if st.button("💾 2. Save SMTP to Local .env", width="stretch"):
+            if not smtp_email or not smtp_password:
+                st.error("Enter Gmail Address and 16-char App Password in the sidebar first.")
+            else:
+                saved = api.save_smtp_env(smtp_email, smtp_password, smtp_host, int(smtp_port))
+                st.success(saved["message"])
+
+    with t_col3:
+        if st.button("📨 3. Send Test Email + CV to Myself", type="primary", width="stretch"):
+            if not smtp_email or not smtp_password:
+                st.error("Enter Gmail Address and 16-char App Password in the sidebar first.")
+            else:
+                if st.session_state.ats_result is not None:
+                    test_att_bytes = st.session_state.ats_result["pdf_bytes"]
+                    test_att_name = f"{cv.get('full_name', 'Candidate').replace(' ', '_')}_ATS_CV.pdf"
+                else:
+                    test_att_bytes = st.session_state.cv_bytes
+                    test_att_name = st.session_state.cv_filename
+
+                with st.spinner(f"Sending test application email with {test_att_name} to {smtp_email}..."):
+                    test_res = api.send_email(
+                        smtp_email=smtp_email,
+                        smtp_password=smtp_password,
+                        smtp_host=smtp_host,
+                        smtp_port=int(smtp_port),
+                        recipient_email=smtp_email.strip(),
+                        subject=f"[SMTP Test] Job Seeker Ready – {cv.get('full_name', 'Candidate')}",
+                        body=(
+                            f"Hello,\n\n"
+                            f"This is a live test email from your Direct-Career Job Seeker app.\n"
+                            f"Your Gmail SMTP connection ({smtp_host}:{int(smtp_port)}) is working properly, "
+                            f"and your CV ({test_att_name}) is attached.\n\n"
+                            f"You are ready to send real applications from Tab 3 (Found Jobs Table & Send)!"
+                        ),
+                        job_id=None,
+                        reply_to=cv.get("email") or smtp_email,
+                        cc_self=False,
+                        attachment_bytes=test_att_bytes,
+                        attachment_filename=test_att_name,
+                    )
+                if test_res["ok"]:
+                    st.success(f"Test email sent to **{smtp_email}** with attachment **{test_att_name}**! Check your Gmail inbox.")
+                else:
+                    st.error(test_res["message"])
+
+    st.divider()
+    st.markdown("### 🛠️ Common Gmail SMTP Errors & Fixes")
+    st.dataframe(pd.DataFrame(guide["troubleshooting"]), width="stretch", hide_index=True)
